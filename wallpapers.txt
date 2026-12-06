@@ -1,5 +1,5 @@
-http://filebrowser.lemonade-jam.de5.net/public/api/resources/download?hash=1ZO3yTyPDbYt7WWy4zVIrA|yVBR6MVryq5s.png
-http://filebrowser.lemonade-jam.de5.net/public/api/resources/download?hash=83ufdpgxHDsObFBB41O0Bg|hpXA4W8AAO0a.png
-http://filebrowser.lemonade-jam.de5.net/public/api/resources/download?hash=XtQe5LQ0Tob4vqiP-AdO1g|HFs38EKZJlmy.png
-http://filebrowser.lemonade-jam.de5.net/public/api/resources/download?hash=LyA2stU9w7CCDBnNfUu26A|2hQ5DcFgejPo.png
-http://filebrowser.lemonade-jam.de5.net/public/api/resources/download?hash=afntZAB9HiCDRiZ78RxjDw|ki1eFH2sX89i.png
+https://github.com/user-attachments/assets/049eb5c2-1be6-48fe-8011-679b86ca735c|yVBR6MVryq5s.webp
+https://github.com/user-attachments/assets/00e655e4-7628-480b-8542-b796d6a99233|hpXA4W8AAO0a.webp
+https://github.com/user-attachments/assets/1b776e98-6fbd-4943-bdc9-10dabb9f6a58|HFs38EKZJlmy.webp
+https://github.com/user-attachments/assets/f273b4ae-42b9-4b11-a893-3825643a8643|2hQ5DcFgejPo.webp
+https://github.com/user-attachments/assets/0adae76f-f178-4e6a-a2ae-67d8f8455172|ki1eFH2sX89i.webp

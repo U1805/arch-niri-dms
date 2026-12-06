@@ -47,8 +47,8 @@
 |---:|---|---|---|---|
 | 安装入口 | 仓库 `${BRANCH:-main}.tar.gz` | 外部：GitHub | `strap.sh` 下载仓库 | 解压到 `/tmp/arch-niri-dms` |
 | 0.0 | 全部已安装包 | 当前软件仓库 | 同步软件包数据库并更新系统 | 不单独运行 `pacman -Sy`，避免部分更新 |
-| 0.1 | `bash`, `curl`, `wget`, `tar`, `unzip`, `git`, `jq`, `vim` | 官方 | 提供基础工具 | 将全局 `EDITOR` 设置为 `vim` |
-| 0.2 | `nodejs`, `bun`, `uv`, `rust`, `go` | 官方 | 提供软件包工具和开发环境 | 使用 `pacman -S --needed` 安装 |
+| 0.1 | `bash`, `curl`, `wget`, `tar`, `unzip`, `git`, `jq`, `vim`, `openssh` | 官方 | 提供基础工具与 SSH 客户端/服务端 | 将全局 `EDITOR` 设置为 `vim` |
+| 0.2 | `nodejs`, `bun`, `uv`, `rust`, `go`, `docker`, `docker-compose` | 官方 | 提供软件包工具、开发环境与容器运行时 | 使用 `pacman -S --needed` 安装 |
 | 0.3 | 当前 Pacman 镜像列表 | README 基础安装配置 | 使用中国网络环境下已经配置的镜像 | 不再询问或运行 Reflector，避免重复测速和额外等待 |
 | 0.4 | `archlinux-keyring` | 官方 | 更新 Arch 签名密钥 | 在系统更新后使用 `pacman -S --needed` 安装 |
 | 0.5 | `[multilib]` | Arch 官方仓库配置 | 提供 32 位库 | 仅修改 `/etc/pacman.conf`。已启用时跳过 |
@@ -197,7 +197,6 @@ AUR/ArchLinuxCN 条目由目标用户通过 Paru 批量安装，Flatpak 应用�
 | 顺序 | 应用 ID | 来源 | 作用 |
 |---:|---|---|---|
 | 8.19 | `com.rustdesk.RustDesk` | Flathub | 远程桌面 |
-| 8.20 | `it.mijorus.gearlever` | Flathub | AppImage 管理 |
 | 8.21 | `com.google.Chrome` | Flathub | Chrome 浏览器 |
 | 8.22 | `org.keepassxc.KeePassXC` | Flathub | 密码管理 |
 | 8.23 | `com.qq.QQ` | Flathub | QQ |
@@ -222,6 +221,7 @@ AUR/ArchLinuxCN 条目由目标用户通过 Paru 批量安装，Flatpak 应用�
 | 8.37 | EasyTier 最新稳定版 x86_64 ZIP | 外部：GitHub Release | 提供 P2P VPN | 两个命令已存在时跳过；仅验证 ZIP，不验证签名或哈希 |
 | 8.38 | GTK、终端、Flatpak 和应用菜单设置 | 本地操作 | 配置深色主题、默认终端、Flatpak 权限和应用菜单 | 安装应用后执行。隐藏辅助程序入口。保留 Fcitx 和 Thunar 主入口 |
 | 8.39 | `keyd.service` 和 keyd 配置 | 本地操作 | 启用 keyd 并重新加载按键映射 | 仅当 keyd 已安装时执行；启动后短暂重试 reload，避免服务套接字初始化竞态；失败时写入报告 |
+| 8.40 | `docker.service` 与 `sshd.service` | 本地操作 | 将用户加入 `docker` 组并启用 Docker 与 SSH 服务 | 仅当对应包已安装时执行；Docker 自动读取 `etc/systemd/system/docker.service.d/proxy.conf` |
 
 ## 6. 无法预先列出的安装项
 

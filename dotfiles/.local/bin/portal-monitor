@@ -1,0 +1,453 @@
+#!/usr/bin/env python3
+"""
+Captive Portal background monitor for NetworkManager + DMS notifications.
+
+Listens to NetworkManager D-Bus events via `gdbus monitor`, confirms captive
+portals via `~/.local/bin/portal --check` (bypassing system proxies), and posts
+an actionable DMS notification that launches the isolated Flatpak Chrome auth
+window on click.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+import signal
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+PORTAL_BIN = str(Path.home() / ".local" / "bin" / "portal")
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [portal-monitor] %(levelname)s: %(message)s",
+    datefmt="%H:%M:%S",
+    stream=sys.stdout,
+)
+log = logging.getLogger("portal-monitor")
+
+# NetworkManager Connectivity enum values:
+# 0=UNKNOWN, 1=NONE, 2=PORTAL, 3=LIMITED, 4=FULL
+NM_CONN_NONE = 1
+NM_CONN_PORTAL = 2
+NM_CONN_LIMITED = 3
+NM_CONN_FULL = 4
+
+# NetworkManager State enum values:
+# 20=DISCONNECTED, 50=CONNECTED_LOCAL, 60=CONNECTED_SITE, 70=CONNECTED_GLOBAL
+NM_STATE_DISCONNECTED = 20
+NM_STATE_CONNECTED_SITE = 60
+NM_STATE_CONNECTED_GLOBAL = 70
+
+
+def close_notification(notif_id: int) -> None:
+    if notif_id <= 0:
+        return
+    try:
+        subprocess.run(
+            [
+                "gdbus",
+                "call",
+                "--session",
+                "--dest",
+                "org.freedesktop.Notifications",
+                "--object-path",
+                "/org/freedesktop/Notifications",
+                "--method",
+                "org.freedesktop.Notifications.CloseNotification",
+                str(notif_id),
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=3.0,
+        )
+    except Exception:
+        pass
+
+
+def send_info_notification(title: str, body: str, icon: str = "network-wireless-connected") -> None:
+    try:
+        subprocess.Popen(
+            [
+                "notify-send",
+                "--app-name=Captive Portal",
+                f"--icon={icon}",
+                "--urgency=normal",
+                "--expire-time=4000",
+                title,
+                body,
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception as exc:
+        log.warning("Failed to send info notification: %s", exc)
+
+
+def run_portal_check() -> dict[str, object] | None:
+    try:
+        res = subprocess.run(
+            [PORTAL_BIN, "--check"],
+            capture_output=True,
+            text=True,
+            timeout=18.0,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            return json.loads(res.stdout.strip())
+    except Exception as exc:
+        log.warning("portal --check failed: %s", exc)
+    return None
+
+
+def trigger_nm_connectivity_refresh() -> None:
+    """Ask NetworkManager to re-check connectivity so status bar icon updates promptly."""
+    try:
+        subprocess.run(
+            ["nmcli", "networking", "connectivity", "check"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=6.0,
+        )
+    except Exception:
+        pass
+
+
+class PortalMonitor:
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._check_timer: threading.Timer | None = None
+        self._check_in_progress = False
+
+        # Notification state
+        self._notif_proc: subprocess.Popen[str] | None = None
+        self._notif_id: int = 0
+        self._active_portal_key: tuple[str, str] | None = None
+        self._active_portal_ssid: str = ""
+        self._dismissed_key: tuple[str, str] | None = None
+
+        # Post-click auth completion poller
+        self._poll_cancel = threading.Event()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        self._poll_cancel.set()
+        with self._lock:
+            if self._check_timer:
+                self._check_timer.cancel()
+        self._clear_portal_notification(announce_success=False)
+
+    def schedule_check(self, delay: float = 1.0, reason: str = "") -> None:
+        with self._lock:
+            if self._stop_event.is_set():
+                return
+            if self._check_timer:
+                self._check_timer.cancel()
+            self._check_timer = threading.Timer(delay, self._run_check_worker, args=(reason,))
+            self._check_timer.daemon = True
+            self._check_timer.start()
+
+    def _run_check_worker(self, reason: str) -> None:
+        with self._lock:
+            if self._check_in_progress or self._stop_event.is_set():
+                return
+            self._check_in_progress = True
+
+        try:
+            log.info("Running portal check (reason: %s)", reason)
+            info = run_portal_check()
+            if not info:
+                return
+
+            status = str(info.get("status", ""))
+            ssid = str(info.get("ssid", "") or "")
+            gateway = str(info.get("gateway", "") or "")
+            url = str(info.get("url", "") or "")
+            tun_active = bool(info.get("tun_active", False))
+
+            log.info(
+                "Check result: status=%s ssid=%r gw=%s tun=%s url=%s",
+                status,
+                ssid,
+                gateway,
+                tun_active,
+                url,
+            )
+
+            if status == "portal" and url:
+                self._handle_portal_detected(ssid, gateway, url, tun_active)
+            elif status == "online":
+                self._clear_portal_notification(announce_success=True)
+                with self._lock:
+                    self._dismissed_key = None
+            elif status == "offline" and not gateway:
+                self._clear_portal_notification(announce_success=False)
+                with self._lock:
+                    self._dismissed_key = None
+        finally:
+            with self._lock:
+                self._check_in_progress = False
+
+    def _handle_portal_detected(self, ssid: str, gateway: str, url: str, tun_active: bool) -> None:
+        key = (ssid, gateway)
+        with self._lock:
+            if self._dismissed_key == key:
+                log.info("Portal notification already dismissed for %s; skipping", key)
+                return
+            if self._active_portal_key == key and self._notif_proc and self._notif_proc.poll() is None:
+                log.info("Portal notification already active for %s", key)
+                return
+
+        self._clear_portal_notification(announce_success=False)
+        self._show_portal_notification(key, ssid, url, tun_active)
+
+    def _show_portal_notification(
+        self,
+        key: tuple[str, str],
+        ssid: str,
+        url: str,
+        tun_active: bool,
+    ) -> None:
+        title = f"Wi-Fi「{ssid}」需要认证" if ssid else "当前网络需要门户认证"
+        body = "点击打开隔离认证窗口（已临时绕过代理）"
+        if tun_active:
+            body += "\n注意：检测到 TUN 代理已开启，若页面无法加载请先在 Sparkle 中临时关闭 TUN。"
+
+        cmd = [
+            "notify-send",
+            "--app-name=Captive Portal",
+            "--icon=network-wireless-acquiring",
+            "--urgency=critical",
+            "--expire-time=0",
+            "--print-id",
+            "--wait",
+            "--action=open=打开认证页",
+            title,
+            body,
+        ]
+
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                bufsize=1,
+            )
+        except Exception as exc:
+            log.error("Failed to run notify-send: %s", exc)
+            return
+
+        with self._lock:
+            self._notif_proc = proc
+            self._notif_id = 0
+            self._active_portal_key = key
+            self._active_portal_ssid = ssid
+
+        t = threading.Thread(
+            target=self._watch_notification,
+            args=(proc, key, ssid, url),
+            daemon=True,
+        )
+        t.start()
+
+    def _watch_notification(
+        self,
+        proc: subprocess.Popen[str],
+        key: tuple[str, str],
+        ssid: str,
+        url: str,
+    ) -> None:
+        action = ""
+        try:
+            assert proc.stdout is not None
+            for raw_line in proc.stdout:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                if line.isdigit() and self._notif_id == 0:
+                    with self._lock:
+                        if self._notif_proc is proc:
+                            self._notif_id = int(line)
+                    log.info("Notification posted (id=%s) for %s", line, key)
+                else:
+                    action = line
+            proc.wait()
+        except Exception as exc:
+            log.warning("Notification watcher error: %s", exc)
+
+        was_current = False
+        with self._lock:
+            if self._notif_proc is proc:
+                was_current = True
+                self._notif_proc = None
+                self._notif_id = 0
+
+        if not was_current or self._stop_event.is_set():
+            return
+
+        if action == "open":
+            log.info("User clicked '打开认证页'; launching portal for %s", url)
+            try:
+                subprocess.Popen(
+                    [PORTAL_BIN, "--open", url],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            except Exception as exc:
+                log.error("Failed to launch portal: %s", exc)
+            self._start_post_auth_poller(key, ssid)
+        else:
+            log.info("Notification dismissed without action for %s", key)
+            with self._lock:
+                self._dismissed_key = key
+                self._active_portal_key = None
+
+    def _start_post_auth_poller(self, key: tuple[str, str], ssid: str) -> None:
+        self._poll_cancel.set()
+        self._poll_cancel = threading.Event()
+        cancel_ev = self._poll_cancel
+
+        def _poll() -> None:
+            # Poll every 3 seconds for up to 4 minutes after user opens the auth window
+            for _ in range(80):
+                if cancel_ev.wait(3.0) or self._stop_event.is_set():
+                    return
+                info = run_portal_check()
+                if not info:
+                    continue
+                cur_key = (str(info.get("ssid", "") or ""), str(info.get("gateway", "") or ""))
+                if cur_key != key and info.get("status") != "online":
+                    return
+                if info.get("status") == "online":
+                    log.info("Auth completed for %s; refreshing NM connectivity", key)
+                    trigger_nm_connectivity_refresh()
+                    self._clear_portal_notification(announce_success=True, ssid_override=ssid)
+                    return
+
+        threading.Thread(target=_poll, daemon=True).start()
+
+    def _clear_portal_notification(self, announce_success: bool, ssid_override: str = "") -> None:
+        with self._lock:
+            had_active = self._active_portal_key is not None
+            ssid = ssid_override or self._active_portal_ssid
+            notif_id = self._notif_id
+            proc = self._notif_proc
+            self._notif_proc = None
+            self._notif_id = 0
+            self._active_portal_key = None
+            self._active_portal_ssid = ""
+
+        if notif_id > 0:
+            close_notification(notif_id)
+        if proc and proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+
+        if announce_success and had_active:
+            self._poll_cancel.set()
+            title = f"Wi-Fi「{ssid}」认证成功" if ssid else "网络认证成功"
+            send_info_notification(title, "网络连接已恢复正常。")
+
+    def on_nm_disconnected(self) -> None:
+        self._poll_cancel.set()
+        self._clear_portal_notification(announce_success=False)
+        with self._lock:
+            self._dismissed_key = None
+
+    def run(self) -> int:
+        log.info("Starting Captive Portal monitor")
+        # Initial check shortly after startup
+        self.schedule_check(delay=1.5, reason="startup")
+
+        conn_re = re.compile(r"'Connectivity':\s*<uint32\s+(\d+)>")
+        state_re = re.compile(r"'State':\s*<uint32\s+(\d+)>")
+
+        while not self._stop_event.is_set():
+            proc = subprocess.Popen(
+                [
+                    "gdbus",
+                    "monitor",
+                    "--system",
+                    "--dest",
+                    "org.freedesktop.NetworkManager",
+                    "--object-path",
+                    "/org/freedesktop/NetworkManager",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                bufsize=1,
+            )
+
+            try:
+                assert proc.stdout is not None
+                for line in proc.stdout:
+                    if self._stop_event.is_set():
+                        break
+
+                    m_conn = conn_re.search(line)
+                    if m_conn:
+                        val = int(m_conn.group(1))
+                        log.info("NM Connectivity changed -> %d", val)
+                        if val == NM_CONN_PORTAL:
+                            self.schedule_check(delay=0.3, reason="nm-portal")
+                        elif val == NM_CONN_LIMITED:
+                            self.schedule_check(delay=1.2, reason="nm-limited")
+                        elif val == NM_CONN_FULL:
+                            self._clear_portal_notification(announce_success=True)
+                            with self._lock:
+                                self._dismissed_key = None
+                        elif val == NM_CONN_NONE:
+                            self.on_nm_disconnected()
+
+                    m_state = state_re.search(line)
+                    if m_state:
+                        val = int(m_state.group(1))
+                        if val == NM_STATE_DISCONNECTED:
+                            log.info("NM State -> DISCONNECTED")
+                            self.on_nm_disconnected()
+                        elif val in (NM_STATE_CONNECTED_SITE, NM_STATE_CONNECTED_GLOBAL):
+                            log.info("NM State -> CONNECTED (%d)", val)
+                            self.schedule_check(delay=1.5, reason=f"nm-state-{val}")
+
+                    if "'PrimaryConnection':" in line:
+                        log.info("NM PrimaryConnection changed")
+                        with self._lock:
+                            self._dismissed_key = None
+                        self.schedule_check(delay=1.8, reason="primary-connection-changed")
+            finally:
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=2.0)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+
+            if not self._stop_event.is_set():
+                log.warning("gdbus monitor exited unexpectedly; restarting in 3s")
+                self._stop_event.wait(3.0)
+
+        return 0
+
+
+def main() -> int:
+    monitor = PortalMonitor()
+
+    def _handle_signal(_signum: int, _frame: object) -> None:
+        monitor.stop()
+
+    signal.signal(signal.SIGTERM, _handle_signal)
+    signal.signal(signal.SIGINT, _handle_signal)
+    return monitor.run()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

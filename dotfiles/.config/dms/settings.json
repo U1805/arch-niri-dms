@@ -97,10 +97,10 @@
           "showMicPercent": true
         }
       ],
-      "spacing": 4,
+      "spacing": 2,
       "innerPadding": 4,
       "bottomGap": 0,
-      "transparency": 0.95,
+      "transparency": 0.9,
       "widgetTransparency": 0.95,
       "squareCorners": false,
       "noBackground": false,
@@ -137,7 +137,9 @@
       "shadowCustomColor": "#000000",
       "clickThrough": false,
       "followInterfaceStyle": false,
-      "widgetFollowInterfaceStyle": false
+      "widgetFollowInterfaceStyle": false,
+      "barLengthMode": "full",
+      "widgetStyle": "pills"
     }
   ],
   "builtInPluginSettings": {
@@ -351,8 +353,8 @@
       "taskbarAlign": "center",
       "widgetExpansion": "popout",
       "iconSize": 40,
-      "spacing": 4,
-      "itemSpacing": 4,
+      "spacing": 8,
+      "itemSpacing": 8,
       "margin": 0,
       "bottomGap": 0,
       "transparency": 1,
@@ -412,5 +414,15 @@
   "dmsWindowsFloatingSeeded": [
     "niri"
   ],
-  "avatarRing": "primary"
+  "avatarRing": "primary",
+  "osdAlwaysShowValue": false,
+  "launcherPluginVisibility": {
+    "dms_vpn": {
+      "allowWithoutTrigger": true
+    }
+  },
+  "motionEffect": 0,
+  "density": "comfortable",
+  "osdKeyboardLayoutEnabled": false,
+  "niriLayoutGapsOverride": -1
 }

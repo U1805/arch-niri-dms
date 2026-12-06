@@ -45,7 +45,10 @@ backup_and_copy_dotfiles() {
 
 finalize_user_resources() {
   local tool
-  local user_tools=(clean media-info pac pacd pacrrr preview timer change-grub-theme)
+  local user_tools=(
+    clean media-info pac pacd pacrrr preview timer change-grub-theme
+    portal portal-monitor google-chrome ai-auth webdav-sync
+  )
   local niri_runtime_files=(alttab.kdl colors.kdl cursor.kdl layout.kdl outputs.kdl)
 
   LANG=en_US.UTF-8 LANGUAGE=en_US.UTF-8 xdg-user-dirs-update --force || true
@@ -79,6 +82,12 @@ finalize_user_resources() {
   if ! niri validate --config "$HOME/.config/niri/config.kdl"; then
     printf 'Error: The deployed Niri configuration is invalid.\n' >&2
     return 1
+  fi
+
+  if [[ -f "$HOME/.config/systemd/user/captive-portal-monitor.service" ]]; then
+    mkdir -p "$HOME/.config/systemd/user/graphical-session.target.wants"
+    ln -sfn "../captive-portal-monitor.service" \
+      "$HOME/.config/systemd/user/graphical-session.target.wants/captive-portal-monitor.service"
   fi
 
   if [[ -f "$DMS_DOC_FILE" ]]; then
@@ -118,6 +127,7 @@ fi
 
 DMS_DOTFILES_DIR="$PARENT_DIR/dotfiles"
 DMS_DOC_FILE="$PARENT_DIR/dms-shorin-docs.md"
+GITHUB_CURL_WRAPPER="${SHORIN_GITHUB_CURL_WRAPPER:-$PARENT_DIR/github-wrapper/curl-github-wrapper.sh}"
 USER_ENV=(env HOME="$HOME_DIR" USER="$TARGET_USER" DMS_DOTFILES_DIR="$DMS_DOTFILES_DIR" DMS_DOC_FILE="$DMS_DOC_FILE")
 
 section "Shorin DMS" "Deploy repository resources"
@@ -155,7 +165,7 @@ log "Download wallpapers."
 WALLPAPER_DIR="$HOME_DIR/Pictures/Wallpapers"
 WALLPAPER_ENTRIES=()
 if [[ -f "$PARENT_DIR/wallpapers.txt" ]]; then
-  while IFS= read -r entry; do
+  while IFS= read -r entry || [[ -n "$entry" ]]; do
     [[ -z "$entry" || "$entry" == \#* ]] && continue
     WALLPAPER_ENTRIES+=("$entry")
   done <"$PARENT_DIR/wallpapers.txt"
@@ -185,9 +195,16 @@ for entry in "${WALLPAPER_ENTRIES[@]}"; do
   fi
   WALLPAPER_PART="$wallpaper_part"
   rm -f -- "$wallpaper_part"
-  if curl --fail --location --show-error --progress-bar \
-      --retry 3 --retry-delay 2 --connect-timeout 15 \
-      -o "$wallpaper_part" "$url"; then
+  if [[ -x "$GITHUB_CURL_WRAPPER" ]]; then
+    download_cmd=("$GITHUB_CURL_WRAPPER" "$wallpaper_part" "$url")
+  else
+    download_cmd=(
+      curl --fail --location --show-error --progress-bar
+      --retry 3 --retry-delay 2 --connect-timeout 15
+      -o "$wallpaper_part" "$url"
+    )
+  fi
+  if "${download_cmd[@]}"; then
     mv -f -- "$wallpaper_part" "$wallpaper_target"
     WALLPAPER_PART=""
     chown "$TARGET_USER:" "$WALLPAPER_DIR/$filename"
@@ -240,11 +257,17 @@ for required_niri_file in alttab.kdl colors.kdl cursor.kdl layout.kdl outputs.kd
   fi
 done
 
-for tool in clean media-info pac pacd pacrrr preview timer change-grub-theme; do
+for tool in clean media-info pac pacd pacrrr preview timer change-grub-theme portal portal-monitor google-chrome ai-auth webdav-sync; do
   if [[ ! -x "$HOME_DIR/.local/bin/$tool" ]]; then
     error "The user tool is not executable: $HOME_DIR/.local/bin/$tool."
     exit 1
   fi
 done
+
+if [[ ! -f "$HOME_DIR/.config/systemd/user/captive-portal-monitor.service" || \
+      ! -L "$HOME_DIR/.config/systemd/user/graphical-session.target.wants/captive-portal-monitor.service" ]]; then
+  error "The user service captive-portal-monitor.service is not deployed or enabled."
+  exit 1
+fi
 
 success "Repository resources, user settings, and the desktop state are valid."

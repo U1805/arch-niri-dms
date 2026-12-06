@@ -1,0 +1,1488 @@
+#!/usr/bin/env python3
+"""ai-auth: Unified multi-account credential manager for AI coding CLIs.
+
+Phase 1 implements Antigravity CLI (`agy`) using centralized storage under
+`~/.local/share/ai-auth/` with symlink-based switching and safety guards.
+`codex` and `claude` adapters are reserved for Phase 2.
+"""
+
+from __future__ import annotations
+
+import concurrent.futures
+import contextlib
+import datetime
+import fcntl
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any, Dict, Iterator, List, Optional, Tuple
+
+VERSION = "0.2.0"
+
+BLOCK_START = "# >>> ai-auth >>>"
+BLOCK_END = "# <<< ai-auth <<<"
+
+
+# ---------------------------------------------------------------------------
+# Path & filesystem helpers
+# ---------------------------------------------------------------------------
+
+
+def home_dir() -> Path:
+    return Path.home()
+
+
+def install_bin_path() -> Path:
+    return home_dir() / ".local" / "bin" / "ai-auth"
+
+
+def data_root() -> Path:
+    return home_dir() / ".local" / "share" / "ai-auth"
+
+
+def env_file_path() -> Path:
+    return data_root() / "env.sh"
+
+
+def bash_profile_path() -> Path:
+    return home_dir() / ".bash_profile"
+
+
+def ensure_dir(path: Path, mode: int = 0o700) -> None:
+    path.mkdir(parents=True, exist_ok=True)
+    os.chmod(path, mode)
+
+
+def atomic_write_bytes(path: Path, data: bytes, mode: int = 0o600) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        os.chmod(tmp_name, mode)
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_name, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name)
+        raise
+
+
+def atomic_write_text(path: Path, text: str, mode: int = 0o600) -> None:
+    atomic_write_bytes(path, text.encode("utf-8"), mode=mode)
+
+
+def atomic_copy_file(src: Path, dst: Path, mode: int = 0o600) -> None:
+    data = src.read_bytes()
+    atomic_write_bytes(dst, data, mode=mode)
+
+
+def atomic_symlink(target: Path, link_path: Path) -> None:
+    link_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_name = f".{link_path.name}.{os.getpid()}.{os.urandom(4).hex()}.lnk"
+    tmp_path = link_path.parent / tmp_name
+    try:
+        os.symlink(str(target), str(tmp_path))
+        os.replace(str(tmp_path), str(link_path))
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_path)
+        raise
+
+
+@contextlib.contextmanager
+def file_lock(lock_path: Path) -> Iterator[None]:
+    ensure_dir(lock_path.parent, mode=0o700)
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        with contextlib.suppress(OSError):
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+def parse_iso_timestamp(raw: str) -> Optional[datetime.datetime]:
+    if not raw:
+        return None
+    s = raw.strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    # Truncate nanoseconds (>6 fractional digits) for Python <3.11 compatibility.
+    m = re.match(r"^(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2})\.(\d+)(.*)$", s)
+    if m:
+        frac = m.group(2)[:6].ljust(6, "0")
+        s = f"{m.group(1)}.{frac}{m.group(3)}"
+    try:
+        dt = datetime.datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        return dt
+    except ValueError:
+        return None
+
+
+def format_duration_short(seconds: int) -> str:
+    if seconds <= 0:
+        return "now"
+    mins = seconds // 60
+    if mins < 60:
+        return f"{max(1, mins)}m"
+    hours, rem_m = divmod(mins, 60)
+    if hours < 24:
+        return f"{hours}h{rem_m:02d}m" if rem_m else f"{hours}h"
+    days, rem_h = divmod(hours, 24)
+    return f"{days}d{rem_h}h" if rem_h else f"{days}d"
+
+
+def format_expiry_status(raw: str) -> str:
+    dt = parse_iso_timestamp(raw)
+    if dt is None:
+        return "unknown"
+    now = datetime.datetime.now(datetime.timezone.utc)
+    local_dt = dt.astimezone()
+    ts_str = local_dt.strftime("%Y-%m-%d %H:%M")
+    delta = dt - now
+    secs = int(delta.total_seconds())
+    if secs <= 0:
+        return f"expired ({ts_str}; auto-refreshes on start)"
+    return f"valid ({format_duration_short(secs)} left, until {ts_str})"
+
+
+def find_running_processes(comm_name: str) -> List[Tuple[int, str]]:
+    """Find active processes whose exact comm matches `comm_name`."""
+    results: List[Tuple[int, str]] = []
+    my_pid = os.getpid()
+
+    pgrep_bin = shutil.which("pgrep")
+    if pgrep_bin:
+        proc = subprocess.run(
+            [pgrep_bin, "-x", comm_name],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        pids = [int(line.strip()) for line in proc.stdout.splitlines() if line.strip().isdigit()]
+    else:
+        pids = []
+        proc_dir = Path("/proc")
+        if proc_dir.is_dir():
+            for entry in proc_dir.iterdir():
+                if not entry.name.isdigit():
+                    continue
+                try:
+                    if (entry / "comm").read_text(encoding="utf-8", errors="ignore").strip() == comm_name:
+                        pids.append(int(entry.name))
+                except OSError:
+                    continue
+
+    pids = [p for p in pids if p != my_pid]
+    if not pids:
+        return results
+
+    ps_bin = shutil.which("ps")
+    tty_map: Dict[int, str] = {}
+    if ps_bin:
+        ps_proc = subprocess.run(
+            [ps_bin, "-o", "pid=,tty=,etime=", "-p", ",".join(str(p) for p in pids)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        for line in ps_proc.stdout.splitlines():
+            parts = line.split()
+            if len(parts) >= 3 and parts[0].isdigit():
+                tty_map[int(parts[0])] = f"tty={parts[1]} up={parts[2]}"
+
+    for pid in pids:
+        results.append((pid, tty_map.get(pid, "")))
+    return results
+
+
+def is_valid_email(email: str) -> bool:
+    if not email or "@" not in email:
+        return False
+    if any(ch in email for ch in ("/", "\\", "\0", " ", "\t", "\n", "\r")):
+        return False
+    if ".." in email:
+        return False
+    local, _, domain = email.partition("@")
+    return bool(local and domain and "." in domain)
+
+
+def is_valid_alias(name: str) -> bool:
+    if not name:
+        return False
+    if name in ("set", "rm", "list", "help"):
+        return False
+    if any(ch in name for ch in ("@", "/", "\\", "\0", " ", "\t", "\n", "\r")):
+        return False
+    if name in (".", ".."):
+        return False
+    return True
+
+
+def eprint(*args: object) -> None:
+    print(*args, file=sys.stderr)
+
+
+# ---------------------------------------------------------------------------
+# Tool Adapter base & implementations
+# ---------------------------------------------------------------------------
+
+
+class ToolAdapter:
+    name: str = ""
+    summary: str = ""
+    implemented: bool = False
+
+    def store_dir(self) -> Path:
+        return data_root() / self.name
+
+    def help_text(self) -> str:
+        raise NotImplementedError
+
+    def action_help_text(self, action: str) -> Optional[str]:
+        return None
+
+    def dispatch(self, args: List[str]) -> int:
+        raise NotImplementedError
+
+    def import_for_init(self) -> None:
+        return
+
+
+class PlaceholderAdapter(ToolAdapter):
+    def __init__(self, name: str, summary: str, planned_note: str) -> None:
+        self.name = name
+        self.summary = summary
+        self.planned_note = planned_note
+        self.implemented = False
+
+    def help_text(self) -> str:
+        return (
+            f"Usage: ai-auth {self.name} <action> [options]\n\n"
+            f"{self.summary}\n\n"
+            f"Status: NOT IMPLEMENTED YET (placeholder reserved for Phase 2).\n"
+            f"Planned design:\n"
+            f"  {self.planned_note}\n"
+        )
+
+    def dispatch(self, args: List[str]) -> int:
+        if not args or args[0] in ("help", "-h", "--help"):
+            print(self.help_text().rstrip())
+            return 0
+        eprint(f"[{self.name}] Not implemented yet (planned for Phase 2).")
+        eprint(f"Run 'ai-auth {self.name} help' for planned architecture details.")
+        return 2
+
+
+class AgyAdapter(ToolAdapter):
+    name = "agy"
+    summary = "Manage Antigravity CLI (agy) Google OAuth accounts."
+    implemented = True
+
+    TOKEN_FILENAME = "antigravity-oauth-token"
+    ACTIONS = ("status", "list", "usage", "import", "add", "use", "alias", "rm", "help")
+    GROUP_SHORT_NAMES = {
+        "Gemini Models": "Gemini",
+        "Claude and GPT models": "Claude/GPT",
+    }
+
+    def live_token_path(self) -> Path:
+        return home_dir() / ".gemini" / "antigravity-cli" / self.TOKEN_FILENAME
+
+    def aliases_path(self) -> Path:
+        return self.store_dir() / "aliases.json"
+
+    def lock_path(self) -> Path:
+        return self.store_dir() / ".lock"
+
+    def account_token_path(self, email: str) -> Path:
+        return self.store_dir() / email / self.TOKEN_FILENAME
+
+    # -- Help text -----------------------------------------------------------
+
+    def help_text(self) -> str:
+        return (
+            "Usage: ai-auth agy <action> [options]\n\n"
+            f"{self.summary}\n\n"
+            "Actions:\n"
+            "  status [-q|--quota]        Show active account, managed accounts, symlink health & env\n"
+            "  list [-q|--quota]          List all managed accounts and aliases (optional live quota)\n"
+            "  usage [email|alias]        Fetch live quota remaining % and reset time (all or one)\n"
+            "  import                     Import current live token into ~/.local/share/ai-auth/agy/<email>/\n"
+            "  add [--force]              Log in to a new account via agy and import it (auto-rollback on cancel)\n"
+            "  use <email|alias> [--force]\n"
+            "                             Switch active account symlink to <email|alias>\n"
+            "  alias [list|set|rm] ...    Manage aliases for email accounts\n"
+            "  rm <email|alias> [--force] Remove a managed account and its aliases\n"
+            "  help [action]              Show help for agy or a specific action\n\n"
+            "Examples:\n"
+            "  ai-auth agy status\n"
+            "  ai-auth agy list -q\n"
+            "  ai-auth agy usage\n"
+            "  ai-auth agy add\n"
+            "  ai-auth agy alias set pro1\n"
+            "  ai-auth agy use pro2\n"
+        )
+
+    def action_help_text(self, action: str) -> Optional[str]:
+        helps = {
+            "status": (
+                "Usage: ai-auth agy status [-q|--quota]\n\n"
+                "Show detailed diagnostics for Antigravity CLI credentials:\n"
+                "  - Live token path & symlink health\n"
+                "  - Currently active account email & aliases\n"
+                "  - AGY_CLI_FORCE_FILE_TOKEN_STORAGE environment status\n"
+                "  - Running agy processes\n"
+                "  - Full table of managed accounts\n\n"
+                "Options:\n"
+                "  -q, --quota  Also query live quota percentages and reset times for all accounts.\n"
+            ),
+            "list": (
+                "Usage: ai-auth agy list [-q|--quota]\n\n"
+                "List all managed agy accounts, their aliases, auth method, and access token expiry.\n"
+                "The currently active account is marked with '*'.\n\n"
+                "Options:\n"
+                "  -q, --quota  Query live quota remaining % and reset times via isolated 'agy usage --json'.\n"
+                "               Temporary HOME directories are always cleaned up automatically.\n"
+            ),
+            "usage": (
+                "Usage: ai-auth agy usage [email|alias]\n\n"
+                "Query live account quota remaining percentages and reset times using the official\n"
+                "'agy usage --json' command in isolated temporary HOME directories (cleaned up\n"
+                "automatically on exit/error/Ctrl+C). Does not disturb active agy sessions or symlinks.\n\n"
+                "If [email|alias] is omitted, queries all managed accounts concurrently.\n"
+            ),
+            "import": (
+                "Usage: ai-auth agy import\n\n"
+                "Import the currently logged-in credential at:\n"
+                "  ~/.gemini/antigravity-cli/antigravity-oauth-token\n"
+                "into ~/.local/share/ai-auth/agy/<email>/antigravity-oauth-token and atomically\n"
+                "replace the live path with a symlink.\n\n"
+                "If the live path is already a healthy symlink to the managed store, exits cleanly.\n"
+            ),
+            "add": (
+                "Usage: ai-auth agy add [--force]\n\n"
+                "Safely add another Google account:\n"
+                "  1. Verifies no active 'agy' process is running (unless --force).\n"
+                "  2. Preserves the current account (auto-imports if plain file, remembers symlink target).\n"
+                "  3. Temporarily unlinks the live token and launches 'agy' with\n"
+                "     AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 so you can sign in to the new account.\n"
+                "  4. After you exit 'agy' (/exit), imports the new token under its email and links it.\n"
+                "  5. If login is canceled or fails, automatically restores the previous account symlink.\n\n"
+                "Options:\n"
+                "  --force    Proceed even if active 'agy' processes are detected.\n"
+            ),
+            "use": (
+                "Usage: ai-auth agy use <email|alias> [--force]\n\n"
+                "Switch the active agy account by repointing the live token symlink.\n\n"
+                "Safety checks:\n"
+                "  - Refuses to switch while 'agy' processes are running (prevents hourly token\n"
+                "    refresh from overwriting the newly selected account file), unless --force.\n"
+                "  - If the live path became a plain file (e.g. after manual /logout & re-login),\n"
+                "    automatically saves back known emails or warns on untracked emails.\n\n"
+                "Options:\n"
+                "  --force    Bypass active-process guard or overwrite an untracked live file.\n"
+            ),
+            "alias": (
+                "Usage:\n"
+                "  ai-auth agy alias [list]\n"
+                "  ai-auth agy alias set <alias> [email]\n"
+                "  ai-auth agy alias rm <alias>\n\n"
+                "Manage human-friendly aliases mapped to managed email accounts.\n\n"
+                "Sub-actions:\n"
+                "  list                  List all alias -> email mappings (default).\n"
+                "  set <alias> [email]   Bind <alias> to <email>. If [email] is omitted, binds to\n"
+                "                        the currently active account. Aliases cannot contain\n"
+                "                        '@', '/', or whitespace.\n"
+                "  rm <alias>            Remove an existing alias.\n"
+            ),
+            "rm": (
+                "Usage: ai-auth agy rm <email|alias> [--force]\n\n"
+                "Delete a managed account credential and remove all aliases pointing to it.\n"
+                "Refuses to remove the currently active account unless --force is given.\n\n"
+                "Options:\n"
+                "  --force    Allow removing the currently active account (also unlinks live path).\n"
+            ),
+        }
+        return helps.get(action)
+
+    # -- Metadata & alias helpers -------------------------------------------
+
+    def read_token_meta(self, path: Path) -> Tuple[str, str, str]:
+        """Return (email_lower, auth_method, expiry_str). Never returns raw secrets."""
+        try:
+            raw = path.read_text(encoding="utf-8")
+            data = json.loads(raw)
+        except Exception as exc:
+            raise ValueError(f"failed to parse token JSON at {path}: {exc}") from exc
+
+        if not isinstance(data, dict):
+            raise ValueError(f"unexpected token format at {path}: expected JSON object")
+
+        email = str(data.get("id_token_email") or "").strip().lower()
+        if not is_valid_email(email):
+            raise ValueError(
+                f"invalid or missing 'id_token_email' in {path}; cannot identify account"
+            )
+
+        auth_method = str(data.get("auth_method") or "unknown")
+        token_obj = data.get("token")
+        expiry = ""
+        if isinstance(token_obj, dict):
+            expiry = str(token_obj.get("expiry") or "")
+        return email, auth_method, expiry
+
+    def load_aliases(self) -> Dict[str, str]:
+        p = self.aliases_path()
+        if not p.exists():
+            return {}
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return {str(k): str(v).lower() for k, v in data.items()}
+        except Exception:
+            pass
+        return {}
+
+    def save_aliases(self, aliases: Dict[str, str]) -> None:
+        ensure_dir(self.store_dir(), mode=0o700)
+        payload = json.dumps(dict(sorted(aliases.items())), indent=2, ensure_ascii=False) + "\n"
+        atomic_write_text(self.aliases_path(), payload, mode=0o600)
+
+    def list_managed_emails(self) -> List[str]:
+        sd = self.store_dir()
+        if not sd.is_dir():
+            return []
+        emails: List[str] = []
+        for entry in sorted(sd.iterdir(), key=lambda p: p.name):
+            if entry.is_dir() and (entry / self.TOKEN_FILENAME).is_file():
+                emails.append(entry.name)
+        return emails
+
+    def aliases_by_email(self, aliases: Dict[str, str]) -> Dict[str, List[str]]:
+        rev: Dict[str, List[str]] = {}
+        for alias, email in sorted(aliases.items()):
+            rev.setdefault(email, []).append(alias)
+        return rev
+
+    def resolve_target(self, target: str) -> Optional[str]:
+        aliases = self.load_aliases()
+        managed = set(self.list_managed_emails())
+        if target in aliases:
+            email = aliases[target]
+            if email in managed:
+                return email
+            return None
+        lowered = target.strip().lower()
+        if lowered in managed:
+            return lowered
+        return None
+
+    def inspect_live(self) -> Tuple[str, Optional[str], Optional[Path]]:
+        """Inspect live token path.
+
+        Returns (state, active_email, resolved_target):
+          state in:
+            - "missing"
+            - "broken_symlink"
+            - "managed_symlink"
+            - "external_symlink"
+            - "plain_file"
+        """
+        live = self.live_token_path()
+        if live.is_symlink():
+            raw_target = os.readlink(live)
+            resolved = Path(raw_target)
+            if not resolved.is_absolute():
+                resolved = (live.parent / resolved).resolve()
+            else:
+                resolved = resolved.resolve()
+            if not resolved.exists():
+                return "broken_symlink", None, resolved
+            try:
+                store_resolved = self.store_dir().resolve()
+                rel = resolved.relative_to(store_resolved)
+                if len(rel.parts) == 2 and rel.parts[1] == self.TOKEN_FILENAME:
+                    return "managed_symlink", rel.parts[0], resolved
+            except ValueError:
+                pass
+            email: Optional[str] = None
+            with contextlib.suppress(ValueError):
+                email, _, _ = self.read_token_meta(resolved)
+            return "external_symlink", email, resolved
+
+        if live.exists():
+            email = None
+            with contextlib.suppress(ValueError):
+                email, _, _ = self.read_token_meta(live)
+            return "plain_file", email, live
+
+        return "missing", None, None
+
+    def check_running_guard(self, action_desc: str, force: bool) -> bool:
+        procs = find_running_processes("agy")
+        if not procs:
+            return True
+        if force:
+            eprint(f"[warn] Active agy process(es) detected, continuing due to --force:")
+            for pid, info in procs:
+                eprint(f"       pid={pid} {info}".rstrip())
+            return True
+        eprint(f"[error] Cannot {action_desc} while 'agy' is running:")
+        for pid, info in procs:
+            eprint(f"        pid={pid} {info}".rstrip())
+        eprint("Why: a running agy process caches its account in memory and may overwrite")
+        eprint("     the newly linked account file when its 1-hour access token refreshes.")
+        eprint("Exit active agy session(s) first, or pass --force if you accept the risk.")
+        return False
+
+    # -- Quota query helpers -------------------------------------------------
+
+    def _fetch_account_usage(
+        self, email: str, agy_bin: str, timeout: float = 25.0
+    ) -> Tuple[bool, Any]:
+        """Run official `agy usage --json` in an isolated temp HOME directory.
+
+        Returns (True, groups_list) on success, or (False, error_message) on failure.
+        The temporary HOME directory is unconditionally removed in `finally`.
+        """
+        token_path = self.account_token_path(email)
+        if not token_path.is_file():
+            return False, "token file missing"
+
+        tmp_dir = Path(tempfile.mkdtemp(prefix="ai-auth-usage-"))
+        proc: Optional[subprocess.Popen[str]] = None
+        try:
+            os.chmod(tmp_dir, 0o700)
+            cli_dir = tmp_dir / ".gemini" / "antigravity-cli"
+            cli_dir.mkdir(parents=True, exist_ok=True)
+            os.chmod(tmp_dir / ".gemini", 0o700)
+            os.chmod(cli_dir, 0o700)
+            os.symlink(str(token_path.resolve()), str(cli_dir / self.TOKEN_FILENAME))
+
+            child_env = {
+                k: v for k, v in os.environ.items() if not k.startswith("ANTIGRAVITY_")
+            }
+            child_env["HOME"] = str(tmp_dir)
+            child_env["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] = "1"
+
+            proc = subprocess.Popen(
+                [agy_bin, "usage", "--json"],
+                env=child_env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                stdout, stderr = proc.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.communicate()
+                return False, f"timed out after {int(timeout)}s"
+
+            raw = (stdout or "").strip()
+            if not raw:
+                err = (stderr or "").strip().splitlines()
+                hint = err[-1] if err else f"exit code {proc.returncode}"
+                return False, hint
+
+            payload: Optional[Dict[str, Any]] = None
+            try:
+                payload = json.loads(raw)
+            except json.JSONDecodeError:
+                start = raw.find("{")
+                end = raw.rfind("}")
+                if start != -1 and end > start:
+                    with contextlib.suppress(json.JSONDecodeError):
+                        payload = json.loads(raw[start : end + 1])
+
+            if not isinstance(payload, dict):
+                first_line = raw.splitlines()[0][:120]
+                return False, first_line
+
+            if payload.get("status") != "SUCCESS":
+                msg = str(payload.get("error") or payload.get("response") or payload.get("status") or "failed")
+                return False, msg.strip().splitlines()[0][:120]
+
+            groups = ((payload.get("command") or {}).get("data") or {}).get("groups")
+            if not isinstance(groups, list):
+                return False, "unexpected usage JSON schema"
+            return True, groups
+        except BaseException:
+            if proc is not None and proc.poll() is None:
+                with contextlib.suppress(OSError):
+                    proc.kill()
+                with contextlib.suppress(OSError):
+                    proc.wait(timeout=2)
+            raise
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    def fetch_all_usage(self, emails: List[str]) -> Dict[str, Tuple[bool, Any]]:
+        if not emails:
+            return {}
+        agy_bin = os.environ.get("AI_AUTH_AGY_BIN") or shutil.which("agy")
+        if not agy_bin:
+            return {em: (False, "'agy' executable not found in PATH") for em in emails}
+
+        results: Dict[str, Tuple[bool, Any]] = {}
+        max_workers = min(4, len(emails))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+            future_map = {
+                pool.submit(self._fetch_account_usage, em, agy_bin): em for em in emails
+            }
+            for fut in concurrent.futures.as_completed(future_map):
+                em = future_map[fut]
+                try:
+                    results[em] = fut.result()
+                except Exception as exc:
+                    results[em] = (False, str(exc))
+        return results
+
+    def _format_bucket(self, bucket: Dict[str, Any]) -> str:
+        window = str(bucket.get("window") or bucket.get("name") or "?")
+        frac_raw = bucket.get("remaining_fraction")
+        if isinstance(frac_raw, (int, float)):
+            pct = float(frac_raw) * 100.0
+            if 0.0 < pct < 1.0:
+                pct_str = f"{pct:.1f}%"
+            else:
+                pct_str = f"{round(pct)}%"
+        else:
+            pct_str = "?"
+
+        reset_raw = str(bucket.get("reset_time") or "")
+        dt = parse_iso_timestamp(reset_raw)
+        if dt is None or dt.year <= 1970:
+            return f"{window} {pct_str}"
+
+        now = datetime.datetime.now(datetime.timezone.utc)
+        secs = int((dt - now).total_seconds())
+        local_ts = dt.astimezone().strftime("%m-%d %H:%M")
+        rel = format_duration_short(secs)
+        return f"{window} {pct_str} (reset {local_ts}, in {rel})"
+
+    def _format_usage_lines(self, result: Tuple[bool, Any]) -> List[str]:
+        ok, payload = result
+        if not ok:
+            return [f"quota: unavailable ({payload})"]
+
+        groups: List[Dict[str, Any]] = payload
+        if not groups:
+            return ["quota: (no quota groups returned)"]
+
+        rows: List[Tuple[str, str]] = []
+        for grp in groups:
+            raw_name = str(grp.get("name") or "Unknown")
+            label = self.GROUP_SHORT_NAMES.get(raw_name, raw_name)
+            buckets = grp.get("buckets") or []
+            # Prefer short window (5h) before weekly for quick readability.
+            order = {"5h": 0, "weekly": 1}
+            ordered = sorted(
+                buckets,
+                key=lambda b: order.get(str(b.get("window") or ""), 99),
+            )
+            parts = [self._format_bucket(b) for b in ordered if isinstance(b, dict)]
+            rows.append((label, " | ".join(parts) if parts else "(empty)"))
+
+        label_width = max(len(lbl) for lbl, _ in rows)
+        return [f"{lbl + ':':<{label_width + 1}} {text}" for lbl, text in rows]
+
+    # -- Actions -------------------------------------------------------------
+
+    def _print_accounts_table(
+        self,
+        active_email: Optional[str],
+        emails: Optional[List[str]] = None,
+        usage_map: Optional[Dict[str, Tuple[bool, Any]]] = None,
+    ) -> None:
+        if emails is None:
+            emails = self.list_managed_emails()
+        aliases = self.load_aliases()
+        rev = self.aliases_by_email(aliases)
+
+        if not emails:
+            print("Managed accounts: (none)")
+            print("  Tip: run 'ai-auth agy import' or 'ai-auth agy add'.")
+            return
+
+        print(f"Managed accounts ({len(emails)}):")
+        for email in emails:
+            marker = "*" if email == active_email else " "
+            alias_list = rev.get(email, [])
+            alias_str = f" [{', '.join(alias_list)}]" if alias_list else ""
+            token_path = self.account_token_path(email)
+            try:
+                _, auth_method, expiry = self.read_token_meta(token_path)
+                exp_str = format_expiry_status(expiry)
+                detail = f"method={auth_method}, token={exp_str}"
+            except ValueError as exc:
+                detail = f"INVALID ({exc})"
+            print(f"  {marker} {email}{alias_str}")
+            print(f"      {detail}")
+            if usage_map is not None and email in usage_map:
+                for line in self._format_usage_lines(usage_map[email]):
+                    print(f"      {line}")
+
+    def cmd_list(self, args: List[str]) -> int:
+        with_quota = False
+        for arg in args:
+            if arg in ("-h", "--help"):
+                print(self.action_help_text("list"), end="")
+                return 0
+            if arg in ("-q", "--quota"):
+                with_quota = True
+            else:
+                eprint(f"[error] Unknown argument for 'agy list': {arg}")
+                return 2
+
+        state, active_email, _ = self.inspect_live()
+        emails = self.list_managed_emails()
+        usage_map = self.fetch_all_usage(emails) if (with_quota and emails) else None
+        self._print_accounts_table(
+            active_email if state == "managed_symlink" else None,
+            emails=emails,
+            usage_map=usage_map,
+        )
+        return 0
+
+    def cmd_usage(self, args: List[str]) -> int:
+        positional: List[str] = []
+        for arg in args:
+            if arg in ("-h", "--help"):
+                print(self.action_help_text("usage"), end="")
+                return 0
+            if arg.startswith("-"):
+                eprint(f"[error] Unknown option for 'agy usage': {arg}")
+                return 2
+            positional.append(arg)
+
+        if len(positional) > 1:
+            eprint("Usage: ai-auth agy usage [email|alias]")
+            return 2
+
+        state, active_email, _ = self.inspect_live()
+        if positional:
+            email = self.resolve_target(positional[0])
+            if not email:
+                eprint(f"[error] Account or alias not found: '{positional[0]}'")
+                return 1
+            emails = [email]
+        else:
+            emails = self.list_managed_emails()
+
+        usage_map = self.fetch_all_usage(emails) if emails else None
+        self._print_accounts_table(
+            active_email if state == "managed_symlink" else None,
+            emails=emails,
+            usage_map=usage_map,
+        )
+        return 0
+
+    def cmd_status(self, args: List[str]) -> int:
+        with_quota = False
+        for arg in args:
+            if arg in ("-h", "--help"):
+                print(self.action_help_text("status"), end="")
+                return 0
+            if arg in ("-q", "--quota"):
+                with_quota = True
+            else:
+                eprint(f"[error] Unknown argument for 'agy status': {arg}")
+                return 2
+
+        state, active_email, resolved = self.inspect_live()
+        aliases = self.load_aliases()
+        rev = self.aliases_by_email(aliases)
+        live = self.live_token_path()
+
+        print(f"Tool:          agy")
+        print(f"Store dir:     {self.store_dir()}")
+        print(f"Live token:    {live}")
+
+        if state == "managed_symlink" and active_email:
+            alias_list = rev.get(active_email, [])
+            alias_str = f" (aliases: {', '.join(alias_list)})" if alias_list else ""
+            print(f"Link state:    healthy symlink -> {resolved}")
+            print(f"Active acct:   {active_email}{alias_str}")
+        elif state == "plain_file":
+            email_hint = active_email or "unreadable"
+            print(f"Link state:    WARNING: plain file (not symlinked; email={email_hint})")
+            print("               Run 'ai-auth agy import' to re-link into managed store.")
+            print(f"Active acct:   {email_hint} (unmanaged)")
+        elif state == "broken_symlink":
+            print(f"Link state:    ERROR: broken symlink -> {resolved}")
+            print("Active acct:   (none)")
+        elif state == "external_symlink":
+            print(f"Link state:    WARNING: external symlink -> {resolved}")
+            print(f"Active acct:   {active_email or 'unknown'} (external)")
+        else:
+            print("Link state:    not logged in (token file missing)")
+            print("Active acct:   (none)")
+
+        env_val = os.environ.get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE")
+        if env_val:
+            print(f"File storage:  forced (AGY_CLI_FORCE_FILE_TOKEN_STORAGE={env_val})")
+        else:
+            print("File storage:  WARNING: AGY_CLI_FORCE_FILE_TOKEN_STORAGE is not set in current shell")
+            print("               Run 'ai-auth init' and 'source ~/.bash_profile'.")
+
+        procs = find_running_processes("agy")
+        if procs:
+            proc_desc = ", ".join(f"pid={p}" + (f" ({i})" if i else "") for p, i in procs)
+            print(f"Running agy:   {len(procs)} active [{proc_desc}]")
+        else:
+            print("Running agy:   none")
+
+        print()
+        emails = self.list_managed_emails()
+        usage_map = self.fetch_all_usage(emails) if (with_quota and emails) else None
+        self._print_accounts_table(
+            active_email if state == "managed_symlink" else None,
+            emails=emails,
+            usage_map=usage_map,
+        )
+        return 0
+
+    def _import_locked(self, quiet_if_missing: bool = False) -> int:
+        state, active_email, resolved = self.inspect_live()
+        live = self.live_token_path()
+
+        if state == "missing":
+            if quiet_if_missing:
+                print("[agy] import skipped (not logged in yet)")
+                return 0
+            eprint(f"[error] Live token not found: {live}")
+            eprint("Log in with 'agy' first, or run 'ai-auth agy add'.")
+            return 1
+
+        if state == "broken_symlink":
+            eprint(f"[error] Live token is a broken symlink -> {resolved}")
+            eprint("Switch to an existing account with 'ai-auth agy use <email|alias>' or run 'ai-auth agy add'.")
+            return 1
+
+        if state == "managed_symlink" and active_email:
+            try:
+                file_email, _, _ = self.read_token_meta(live)
+            except ValueError as exc:
+                eprint(f"[error] {exc}")
+                return 1
+            if file_email == active_email:
+                print(f"[agy] Already managed and linked: {active_email}")
+                return 0
+            # Target file's internal email drifted from directory name; migrate cleanly.
+            eprint(
+                f"[warn] Managed symlink pointed to slot '{active_email}', "
+                f"but token email is '{file_email}'. Re-importing under '{file_email}'."
+            )
+
+        try:
+            email, _, _ = self.read_token_meta(live)
+        except ValueError as exc:
+            eprint(f"[error] {exc}")
+            return 1
+
+        dest = self.account_token_path(email)
+        existed = dest.exists()
+        ensure_dir(dest.parent, mode=0o700)
+        atomic_copy_file(live, dest, mode=0o600)
+        atomic_symlink(dest, live)
+
+        verb = "Updated & linked" if existed else "Imported & linked"
+        print(f"[agy] {verb}: {email}")
+        print(f"      {live} -> {dest}")
+        return 0
+
+    def cmd_import(self, args: List[str]) -> int:
+        if args and args[0] in ("-h", "--help"):
+            print(self.action_help_text("import"), end="")
+            return 0
+        if args:
+            eprint(f"[error] Unexpected arguments for 'agy import': {' '.join(args)}")
+            return 2
+        with file_lock(self.lock_path()):
+            return self._import_locked(quiet_if_missing=False)
+
+    def import_for_init(self) -> None:
+        with file_lock(self.lock_path()):
+            self._import_locked(quiet_if_missing=True)
+
+    def cmd_add(self, args: List[str]) -> int:
+        force = False
+        for arg in args:
+            if arg in ("-h", "--help"):
+                print(self.action_help_text("add"), end="")
+                return 0
+            if arg == "--force":
+                force = True
+            else:
+                eprint(f"[error] Unknown option for 'agy add': {arg}")
+                return 2
+
+        agy_bin = os.environ.get("AI_AUTH_AGY_BIN") or shutil.which("agy")
+        if not agy_bin:
+            eprint("[error] 'agy' executable not found in PATH.")
+            return 1
+
+        with file_lock(self.lock_path()):
+            if not self.check_running_guard("add a new account", force=force):
+                return 1
+
+            live = self.live_token_path()
+            state, _, resolved = self.inspect_live()
+            prev_target: Optional[Path] = None
+
+            if state == "plain_file":
+                print("[agy] Saving current unmanaged live token before adding new account...")
+                rc = self._import_locked(quiet_if_missing=False)
+                if rc != 0:
+                    eprint("[error] Failed to preserve current live token; aborting 'add'.")
+                    return rc
+                state, _, resolved = self.inspect_live()
+
+            if state in ("managed_symlink", "external_symlink") and resolved is not None:
+                prev_target = resolved
+                live.unlink()
+            elif state == "broken_symlink":
+                live.unlink()
+
+            print("[agy] Launching 'agy' to sign in to the new account...")
+            print("      Complete OAuth login in agy, then exit agy (/exit or Ctrl+D Ctrl+D).")
+
+            child_env = os.environ.copy()
+            child_env["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] = "1"
+
+            interrupted = False
+            try:
+                subprocess.run([agy_bin], env=child_env, check=False)
+            except KeyboardInterrupt:
+                interrupted = True
+
+            # Check whether a new valid token file was produced.
+            new_ok = False
+            new_email: Optional[str] = None
+            if not interrupted and live.exists() and not live.is_symlink():
+                try:
+                    new_email, _, _ = self.read_token_meta(live)
+                    new_ok = True
+                except ValueError as exc:
+                    eprint(f"[warn] New token file is invalid: {exc}")
+
+            if new_ok and new_email:
+                dest = self.account_token_path(new_email)
+                existed = dest.exists()
+                ensure_dir(dest.parent, mode=0o700)
+                atomic_copy_file(live, dest, mode=0o600)
+                atomic_symlink(dest, live)
+                verb = "Updated existing account" if existed else "Added new account"
+                print(f"[agy] {verb}: {new_email}")
+                print(f"      Active symlink: {live} -> {dest}")
+                return 0
+
+            # Roll back to previous symlink if available.
+            if live.exists() and not live.is_symlink():
+                with contextlib.suppress(OSError):
+                    live.unlink()
+            if prev_target is not None and prev_target.exists():
+                atomic_symlink(prev_target, live)
+                eprint("[agy] Login was not completed; restored previous account symlink.")
+            else:
+                eprint("[agy] Login was not completed; no new account added.")
+            return 1
+
+    def cmd_use(self, args: List[str]) -> int:
+        force = False
+        positional: List[str] = []
+        for arg in args:
+            if arg in ("-h", "--help"):
+                print(self.action_help_text("use"), end="")
+                return 0
+            if arg == "--force":
+                force = True
+            elif arg.startswith("-"):
+                eprint(f"[error] Unknown option for 'agy use': {arg}")
+                return 2
+            else:
+                positional.append(arg)
+
+        if len(positional) != 1:
+            eprint("[error] Expected exactly one argument: <email|alias>")
+            eprint("Usage: ai-auth agy use <email|alias> [--force]")
+            return 2
+
+        target_arg = positional[0]
+
+        with file_lock(self.lock_path()):
+            email = self.resolve_target(target_arg)
+            if not email:
+                eprint(f"[error] Account or alias not found: '{target_arg}'")
+                managed = self.list_managed_emails()
+                aliases = self.load_aliases()
+                if managed:
+                    eprint("Available accounts:")
+                    rev = self.aliases_by_email(aliases)
+                    for em in managed:
+                        al = rev.get(em, [])
+                        al_str = f" [{', '.join(al)}]" if al else ""
+                        eprint(f"  - {em}{al_str}")
+                else:
+                    eprint("No managed accounts yet. Run 'ai-auth agy import' or 'ai-auth agy add'.")
+                return 1
+
+            dest = self.account_token_path(email)
+            if not dest.is_file():
+                eprint(f"[error] Managed token file missing: {dest}")
+                return 1
+
+            live = self.live_token_path()
+            state, cur_email, _ = self.inspect_live()
+
+            if state == "managed_symlink" and cur_email == email:
+                rev = self.aliases_by_email(self.load_aliases())
+                al = rev.get(email, [])
+                al_str = f" ({', '.join(al)})" if al else ""
+                print(f"[agy] Already using {email}{al_str}")
+                return 0
+
+            if not self.check_running_guard("switch accounts", force=force):
+                return 1
+
+            # Self-healing check if live path became a plain file.
+            if state == "plain_file":
+                try:
+                    plain_email, _, _ = self.read_token_meta(live)
+                except ValueError as exc:
+                    if not force:
+                        eprint(f"[error] Live token is an unreadable plain file: {exc}")
+                        eprint("Pass --force to overwrite it.")
+                        return 1
+                    eprint(f"[warn] Overwriting unreadable plain live file due to --force.")
+                else:
+                    plain_dest = self.account_token_path(plain_email)
+                    if plain_dest.exists():
+                        atomic_copy_file(live, plain_dest, mode=0o600)
+                        print(f"[agy] [heal] Saved back plain live file for '{plain_email}' before switching.")
+                    else:
+                        if not force:
+                            eprint(
+                                f"[error] Live token is a plain file for untracked account '{plain_email}'."
+                            )
+                            eprint("Run 'ai-auth agy import' first so it isn't lost (or pass --force).")
+                            return 1
+                        eprint(f"[warn] Overwriting untracked account '{plain_email}' due to --force.")
+            elif state == "broken_symlink":
+                eprint("[warn] Replacing broken symlink at live token path.")
+
+            atomic_symlink(dest, live)
+            rev = self.aliases_by_email(self.load_aliases())
+            al = rev.get(email, [])
+            al_str = f" (aliases: {', '.join(al)})" if al else ""
+            print(f"[agy] Switched to {email}{al_str}")
+            print(f"      {live} -> {dest}")
+            return 0
+
+    def cmd_alias(self, args: List[str]) -> int:
+        if not args or args[0] == "list":
+            if len(args) > 1 and args[1] in ("-h", "--help"):
+                print(self.action_help_text("alias"), end="")
+                return 0
+            if len(args) > 1:
+                eprint(f"[error] Unexpected arguments for 'agy alias list': {' '.join(args[1:])}")
+                return 2
+            aliases = self.load_aliases()
+            if not aliases:
+                print("No aliases configured.")
+                print("  Tip: ai-auth agy alias set <alias> [email]")
+                return 0
+            print("Aliases:")
+            for alias, email in sorted(aliases.items()):
+                print(f"  {alias} -> {email}")
+            return 0
+
+        sub = args[0]
+        rest = args[1:]
+
+        if sub in ("help", "-h", "--help"):
+            print(self.action_help_text("alias"), end="")
+            return 0
+
+        if sub == "set":
+            if not rest or rest[0] in ("-h", "--help"):
+                print(self.action_help_text("alias"), end="")
+                return 0 if (rest and rest[0] in ("-h", "--help")) else 2
+            if len(rest) not in (1, 2):
+                eprint("Usage: ai-auth agy alias set <alias> [email]")
+                return 2
+            alias_name = rest[0]
+            if not is_valid_alias(alias_name):
+                eprint(
+                    f"[error] Invalid alias '{alias_name}'. "
+                    "Aliases cannot be empty, reserved, or contain '@', '/', or whitespace."
+                )
+                return 2
+
+            with file_lock(self.lock_path()):
+                managed = set(self.list_managed_emails())
+                if len(rest) == 2:
+                    email = rest[1].strip().lower()
+                    if email not in managed:
+                        eprint(f"[error] Managed account not found: '{email}'")
+                        return 1
+                else:
+                    state, active_email, _ = self.inspect_live()
+                    if state != "managed_symlink" or not active_email or active_email not in managed:
+                        eprint("[error] No currently active managed account. Specify <email> explicitly.")
+                        eprint("Usage: ai-auth agy alias set <alias> <email>")
+                        return 1
+                    email = active_email
+
+                aliases = self.load_aliases()
+                prev = aliases.get(alias_name)
+                aliases[alias_name] = email
+                self.save_aliases(aliases)
+                if prev and prev != email:
+                    print(f"[agy] Updated alias '{alias_name}': {prev} -> {email}")
+                else:
+                    print(f"[agy] Set alias '{alias_name}' -> {email}")
+                return 0
+
+        if sub == "rm":
+            if not rest or rest[0] in ("-h", "--help"):
+                print(self.action_help_text("alias"), end="")
+                return 0 if (rest and rest[0] in ("-h", "--help")) else 2
+            if len(rest) != 1:
+                eprint("Usage: ai-auth agy alias rm <alias>")
+                return 2
+            alias_name = rest[0]
+            with file_lock(self.lock_path()):
+                aliases = self.load_aliases()
+                if alias_name not in aliases:
+                    eprint(f"[error] Alias not found: '{alias_name}'")
+                    return 1
+                target = aliases.pop(alias_name)
+                self.save_aliases(aliases)
+                print(f"[agy] Removed alias '{alias_name}' (was -> {target})")
+                return 0
+
+        eprint(f"[error] Unknown alias sub-action: '{sub}'")
+        eprint("Run 'ai-auth agy alias help' for usage.")
+        return 2
+
+    def cmd_rm(self, args: List[str]) -> int:
+        force = False
+        positional: List[str] = []
+        for arg in args:
+            if arg in ("-h", "--help"):
+                print(self.action_help_text("rm"), end="")
+                return 0
+            if arg == "--force":
+                force = True
+            elif arg.startswith("-"):
+                eprint(f"[error] Unknown option for 'agy rm': {arg}")
+                return 2
+            else:
+                positional.append(arg)
+
+        if len(positional) != 1:
+            eprint("[error] Expected exactly one argument: <email|alias>")
+            eprint("Usage: ai-auth agy rm <email|alias> [--force]")
+            return 2
+
+        with file_lock(self.lock_path()):
+            email = self.resolve_target(positional[0])
+            if not email:
+                eprint(f"[error] Account or alias not found: '{positional[0]}'")
+                return 1
+
+            state, active_email, _ = self.inspect_live()
+            is_active = state == "managed_symlink" and active_email == email
+            if is_active and not force:
+                eprint(f"[error] Cannot remove currently active account '{email}'.")
+                eprint("Switch to another account first ('ai-auth agy use <other>'), or pass --force.")
+                return 1
+
+            if is_active and force:
+                if not self.check_running_guard("remove the active account", force=True):
+                    return 1
+                with contextlib.suppress(OSError):
+                    self.live_token_path().unlink()
+
+            acct_dir = self.store_dir() / email
+            if acct_dir.exists():
+                shutil.rmtree(acct_dir)
+
+            aliases = self.load_aliases()
+            removed_aliases = [k for k, v in aliases.items() if v == email]
+            if removed_aliases:
+                for k in removed_aliases:
+                    aliases.pop(k, None)
+                self.save_aliases(aliases)
+
+            msg = f"[agy] Removed managed account: {email}"
+            if removed_aliases:
+                msg += f" (cleaned aliases: {', '.join(sorted(removed_aliases))})"
+            print(msg)
+            return 0
+
+    def dispatch(self, args: List[str]) -> int:
+        if not args or args[0] in ("-h", "--help"):
+            print(self.help_text().rstrip())
+            return 0
+
+        action = args[0]
+        rest = args[1:]
+
+        if action == "help":
+            if not rest:
+                print(self.help_text().rstrip())
+                return 0
+            ah = self.action_help_text(rest[0])
+            if ah is None:
+                eprint(f"[error] Unknown agy action: '{rest[0]}'")
+                eprint("Run 'ai-auth agy help' for available actions.")
+                return 2
+            print(ah.rstrip())
+            return 0
+
+        handlers = {
+            "status": self.cmd_status,
+            "list": self.cmd_list,
+            "usage": self.cmd_usage,
+            "import": self.cmd_import,
+            "add": self.cmd_add,
+            "use": self.cmd_use,
+            "alias": self.cmd_alias,
+            "rm": self.cmd_rm,
+        }
+        handler = handlers.get(action)
+        if handler is None:
+            eprint(f"[error] Unknown agy action: '{action}'")
+            eprint("Run 'ai-auth agy help' for available actions.")
+            return 2
+        return handler(rest)
+
+
+# ---------------------------------------------------------------------------
+# Adapter registry
+# ---------------------------------------------------------------------------
+
+
+def build_adapters() -> Dict[str, ToolAdapter]:
+    return {
+        "agy": AgyAdapter(),
+        "codex": PlaceholderAdapter(
+            name="codex",
+            summary="Manage OpenAI Codex CLI accounts (~/.codex/auth.json).",
+            planned_note=(
+                "Save-back + atomic copy with auth.json.lock (Codex uses atomic rename "
+                "and single-use rotating refresh tokens, so plain symlinks break on refresh)."
+            ),
+        ),
+        "claude": PlaceholderAdapter(
+            name="claude",
+            summary="Manage Claude Code accounts (~/.claude/.credentials.json + ~/.claude.json).",
+            planned_note=(
+                "Save-back + atomic copy for ~/.claude/.credentials.json combined with "
+                "JSON partial patching of the oauthAccount block inside ~/.claude.json."
+            ),
+        ),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Top-level init & help
+# ---------------------------------------------------------------------------
+
+
+def top_help_text(adapters: Dict[str, ToolAdapter]) -> str:
+    tool_lines = []
+    for name, adapter in adapters.items():
+        tag = "" if adapter.implemented else " [planned]"
+        tool_lines.append(f"  {name:<10} {adapter.summary}{tag}")
+    tools_block = "\n".join(tool_lines)
+    return (
+        f"ai-auth {VERSION} — Unified multi-account credential manager for AI coding CLIs\n\n"
+        "Usage:\n"
+        "  ai-auth init                      Initialize dirs, ~/.local/bin install, env.sh & import\n"
+        "  ai-auth <tool> <action> [args]    Manage accounts for a specific CLI tool\n"
+        "  ai-auth help [init|<tool> [act]]  Show help at any command level\n\n"
+        "Tools:\n"
+        f"{tools_block}\n\n"
+        "Storage:\n"
+        "  ~/.local/bin/ai-auth              Installed CLI executable\n"
+        "  ~/.local/share/ai-auth/           Managed credentials & env.sh (mode 0700)\n"
+        "  ~/.bash_profile                   Sources ~/.local/share/ai-auth/env.sh\n"
+    )
+
+
+def init_help_text() -> str:
+    return (
+        "Usage: ai-auth init\n\n"
+        "Idempotently bootstrap ai-auth on this machine:\n"
+        "  1. Copy this script to ~/.local/bin/ai-auth (mode 0755) if invoked from another path.\n"
+        "  2. Create ~/.local/share/ai-auth/{agy,codex,claude} (mode 0700).\n"
+        "  3. Write ~/.local/share/ai-auth/env.sh (PATH guard + AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1).\n"
+        "  4. Idempotently add a guarded source block to ~/.bash_profile.\n"
+        "  5. Auto-import currently logged-in credentials for all implemented tools.\n"
+    )
+
+
+def build_env_sh() -> str:
+    return (
+        "# Generated by ai-auth init — do not edit manually\n"
+        'case ":$PATH:" in\n'
+        '  *":$HOME/.local/bin:"*) ;;\n'
+        '  *) export PATH="$HOME/.local/bin:$PATH" ;;\n'
+        "esac\n"
+        "export AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1\n"
+    )
+
+
+def update_bash_profile() -> str:
+    profile = bash_profile_path()
+    block = (
+        f"{BLOCK_START}\n"
+        '[[ -f "$HOME/.local/share/ai-auth/env.sh" ]] && . "$HOME/.local/share/ai-auth/env.sh"\n'
+        f"{BLOCK_END}\n"
+    )
+
+    if profile.exists():
+        orig_mode = profile.stat().st_mode & 0o777
+        content = profile.read_text(encoding="utf-8")
+    else:
+        orig_mode = 0o644
+        content = ""
+
+    pattern = re.compile(
+        re.escape(BLOCK_START) + r".*?" + re.escape(BLOCK_END) + r"\n?",
+        re.DOTALL,
+    )
+    if pattern.search(content):
+        new_content = pattern.sub(block, content, count=1)
+        status = "updated existing block" if new_content != content else "already configured"
+    else:
+        sep = "" if (not content or content.endswith("\n")) else "\n"
+        pad = "\n" if content.strip() else ""
+        new_content = f"{content}{sep}{pad}{block}"
+        status = "added source block"
+
+    if new_content != content or not profile.exists():
+        atomic_write_text(profile, new_content, mode=orig_mode)
+    return status
+
+
+def cmd_init(args: List[str], adapters: Dict[str, ToolAdapter]) -> int:
+    if args and args[0] in ("-h", "--help"):
+        print(init_help_text().rstrip())
+        return 0
+    if args:
+        eprint(f"[error] Unexpected arguments for 'init': {' '.join(args)}")
+        return 2
+
+    # 1. Self-install copy to ~/.local/bin/ai-auth
+    src = Path(__file__).resolve()
+    dst = install_bin_path()
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.exists() and os.path.samefile(src, dst):
+        os.chmod(dst, 0o755)
+        print(f"[init] Script already installed at {dst}")
+    else:
+        atomic_copy_file(src, dst, mode=0o755)
+        print(f"[init] Copied script -> {dst}")
+
+    # 2. Create centralized data dirs (0700)
+    root = data_root()
+    ensure_dir(root, mode=0o700)
+    for adapter in adapters.values():
+        ensure_dir(adapter.store_dir(), mode=0o700)
+    print(f"[init] Initialized store directories under {root} (0700)")
+
+    # 3. Write centralized env.sh
+    ef = env_file_path()
+    atomic_write_text(ef, build_env_sh(), mode=0o600)
+    print(f"[init] Wrote environment file -> {ef}")
+
+    # 4. Idempotently wire ~/.bash_profile
+    profile_status = update_bash_profile()
+    print(f"[init] {bash_profile_path()}: {profile_status}")
+
+    # 5. Auto-import all implemented tools
+    for adapter in adapters.values():
+        if adapter.implemented:
+            adapter.import_for_init()
+
+    if not os.environ.get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE"):
+        print()
+        print("Next step: run 'source ~/.bash_profile' (or open a new login shell) to apply env vars.")
+    return 0
+
+
+def cmd_help(args: List[str], adapters: Dict[str, ToolAdapter]) -> int:
+    if not args:
+        print(top_help_text(adapters).rstrip())
+        return 0
+
+    first = args[0]
+    rest = args[1:]
+
+    if first == "init":
+        print(init_help_text().rstrip())
+        return 0
+
+    adapter = adapters.get(first)
+    if adapter is not None:
+        if not rest:
+            print(adapter.help_text().rstrip())
+            return 0
+        ah = adapter.action_help_text(rest[0])
+        if ah is None:
+            eprint(f"[error] Unknown action '{rest[0]}' for tool '{first}'.")
+            return 2
+        print(ah.rstrip())
+        return 0
+
+    eprint(f"[error] Unknown command or tool: '{first}'")
+    eprint("Run 'ai-auth help' for usage.")
+    return 2
+
+
+def main(argv: List[str]) -> int:
+    os.umask(0o077)
+    adapters = build_adapters()
+
+    if not argv or argv[0] in ("-h", "--help"):
+        print(top_help_text(adapters).rstrip())
+        return 0
+
+    cmd = argv[0]
+    rest = argv[1:]
+
+    if cmd == "--version":
+        print(f"ai-auth {VERSION}")
+        return 0
+    if cmd == "help":
+        return cmd_help(rest, adapters)
+    if cmd == "init":
+        return cmd_init(rest, adapters)
+
+    adapter = adapters.get(cmd)
+    if adapter is not None:
+        return adapter.dispatch(rest)
+
+    eprint(f"[error] Unknown command or tool: '{cmd}'")
+    eprint("Run 'ai-auth help' for available commands.")
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

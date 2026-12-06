@@ -224,7 +224,7 @@ if ! exe pacman -Syu --noconfirm; then
     exit 1
 fi
 
-BASE_TOOLS=(bash curl wget tar unzip git jq vim)
+BASE_TOOLS=(bash curl wget tar unzip git jq vim openssh)
 log "Install base tools."
 exe pacman -S --noconfirm --needed "${BASE_TOOLS[@]}"
 
@@ -235,7 +235,7 @@ else
 fi
 export EDITOR=vim
 
-DEV_ENV_PKGS=(nodejs bun uv rust go)
+DEV_ENV_PKGS=(nodejs bun uv rust go docker docker-compose)
 log "Install development tools."
 exe pacman -S --noconfirm --needed "${DEV_ENV_PKGS[@]}"
 

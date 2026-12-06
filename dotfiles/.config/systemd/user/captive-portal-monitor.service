@@ -1,0 +1,13 @@
+[Unit]
+Description=Captive Portal Notification Monitor (NetworkManager -> DMS)
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/portal-monitor
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=graphical-session.target

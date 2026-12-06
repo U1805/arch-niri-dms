@@ -1,0 +1,1791 @@
+#!/usr/bin/env bash
+# webdav-sync —— watchexec + WebDAV 双向同步常驻工具（纯 bash）
+# 设计文档：~/Projects/webdav-sync/DESIGN.md + docs/
+#
+# 退出码：0 成功 / 1 运行时错误 / 2 配置错误 / 3 用法错误
+
+set -u
+BASH_COMPAT=5.2
+
+# ============ 路径常量（XDG / Arch） ============
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/webdav-sync"
+CONFIG_FILE="$CONFIG_DIR/config.yaml"
+SECRETS_DIR="$CONFIG_DIR/secrets"
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/webdav-sync"
+STATE_FILE="${XDG_DATA_HOME:-$HOME/.local/share}/webdav-sync/state.json"
+BACKUP_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/webdav-sync/backups"
+CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/webdav-sync"
+LOG_FILE="$STATE_DIR/webdav-sync.log"
+LOCK_DIR="/tmp/webdav-sync"
+SELF="$(readlink -f "${BASH_SOURCE[0]}")"
+
+# ============ 内联受限 YAML 解析器（原 parse_yaml.sh，子 shell 隔离） ============
+parse_yaml_file() (
+  # parse_yaml.sh —— webdav-sync 受限 YAML 解析器（纯 bash，零依赖）
+  #
+  # 只解析本项目 config.yaml 的固定 schema（docs/01 §3）：
+  #   - 顶层数组：- name: xxx 开始一个 profile
+  #   - 嵌套字典：webdav: / watchexec: / sync: 段（2 空格 = 1 级）
+  #   - 标量：字符串 / 时长 / 布尔 / 数字；行内数组 [a, b]；块状数组 - item
+  #   - 注释：任何位置的 # 即注释起始，其后内容全部忽略（含引号内；值域不含 #）
+  #   - 空值（key:）不输出行（= 缺省，由调用方回落默认值）
+  #
+  # 输出：每行 KEY<TAB>VALUE，KEY 为 profile_N.webdav.local_dir 形式的点路径。
+  # 数组元素输出重复 KEY 行（每行一个值）。全程不 eval。
+  #
+  # 用法：parse_yaml.sh <file>
+  # 退出码：0 成功；1 解析错误（输出错误信息到 stderr）
+
+  set -u
+
+  die() { echo "parse_yaml: $*" >&2; exit 1; }
+
+  # --- 注释剥离：任何位置的 # 截断（引号不豁免，值域不含 #）---
+  strip_comment() {
+    local line=$1
+    printf '%s\n' "${line%%#*}" | sed 's/[[:space:]]*$//'
+  }
+
+  # --- 引号剥壳：双/单引号包裹时剥掉首尾；未闭合报错 ---
+  unquote() {
+    local v=$1
+    case $v in
+      \"*\")
+        printf '%s\n' "${v#\"}" | sed 's/"$//'
+        ;;
+      \'*\')
+        printf '%s\n' "${v#\'}" | sed "s/'$//"
+        ;;
+      \"*|\'*)
+        die "unterminated quote in value: $v"
+        ;;
+      *)
+        printf '%s\n' "$v"
+        ;;
+    esac
+  }
+
+  # --- 行内数组 [a, b] → 逐项剥壳输出；非数组返回 1 ---
+  try_inline_array() {
+    local key=$1 val=$2
+    case $val in
+      \[*\])
+        local inner=${val#[}
+        inner=${inner%]}
+        [ -z "$inner" ] && return 0          # [] 空数组 → 无输出行
+        # 无引号分词会做路径名/花括号展开：filter: [*.md] 在含 .md 文件目录下
+        # 会被 glob 成文件列表、[a, {b,c}] 会被 brace 展开 → 关掉两种展开
+        set -f; set +B
+        local IFS=','
+        local item uv
+        for item in $inner; do
+          # 剥全部首尾空格（参数展开，避免 sed 逐项开销）
+          item="${item#"${item%%[! ]*}"}"
+          item="${item%"${item##*[! ]}"}"
+          [ -z "$item" ] && continue
+          uv=$(unquote "$item") || { set +f; set -B; exit 1; }
+          printf '%s\t%s\n' "$key" "$uv"
+        done
+        set +f; set -B
+        return 0
+        ;;
+      [*) die "unterminated inline array: $val" ;;
+    esac
+    return 1
+  }
+
+  # --- 值校验：不支持语法报错（仅拦 & 锚点；glob 含 * 合法，别名 *x 无法区分不拦）---
+  check_value() {
+    local v=$1
+    case $v in
+      *'{'*|*'}'*) die "inline nested dict not supported: $v" ;;
+      *'&'*) die "anchor not supported: $v" ;;
+    esac
+    return 0
+  }
+
+  main() {
+    local file=$1
+    [ -f "$file" ] || die "no such file: $file"
+
+    local idx=0                      # 当前 profile 序号（1 起）
+    local section=""                 # 当前段：webdav / watchexec / sync / ""
+    local last_key="" last_level=-1  # 块状数组的父键追踪
+
+    local lineno=0
+    local raw line indent level
+    while IFS= read -r raw; do
+      lineno=$((lineno + 1))
+
+      # 制表符缩进 → 报错
+      case $raw in
+        $'\t'*) die "line $lineno: tab indentation not allowed" ;;
+      esac
+
+      # 注释剥离（行首 # 或值后 # 均截断）
+      line=$(strip_comment "$raw")
+      [ -z "$line" ] && continue
+
+      # 缩进计数：2 空格 = 1 级；奇数空格报错
+      indent=${line%%[^ ]*}
+      local nspaces=${#indent}
+      if (( nspaces % 2 != 0 )); then
+        die "line $lineno: odd indentation ($nspaces spaces)"
+      fi
+      level=$((nspaces / 2))
+      line=${line#$indent}
+      [ -z "$line" ] && continue
+
+      # 列表项
+      case $line in
+        "- "*)
+          local rest=${line#- }
+          # - key: value（顶层 - name: xxx 开启新 profile）
+          if [[ $rest == *:* ]]; then
+            local lk=${rest%%:*}
+            local lv=${rest#*:}
+            case $lk in
+              name)
+                if (( level != 0 )); then
+                  die "line $lineno: '- name' must be at top level (level 0)"
+                fi
+                idx=$((idx + 1))
+                section=""
+                last_key="" last_level=-1
+                lv=${lv#"${lv%%[! ]*}"}
+                local uv
+                uv=$(unquote "$lv") || exit 1
+                printf 'profile_%d.name\t%s\n' "$idx" "$uv"
+                ;;
+              *)
+                die "line $lineno: unexpected '- $lk:' at level $level"
+                ;;
+            esac
+          else
+            # - item：块状数组元素，父键 = last_key（须紧跟在 key: 无值行后）
+            if (( level != last_level + 1 )) || [ -z "$last_key" ]; then
+              die "line $lineno: orphan list item '- $rest'"
+            fi
+            [ -z "$rest" ] && continue
+            local uv
+            uv=$(unquote "$rest") || exit 1
+            # 块状数组元素只可能位于段子键下（level 2 父键 + level 3 元素）
+            if [ -z "$section" ]; then
+              die "line $lineno: list item under non-section key '$last_key'"
+            fi
+            printf 'profile_%d.%s.%s\t%s\n' "$idx" "$section" "$last_key" "$uv"
+          fi
+          continue
+          ;;
+      esac
+
+      # 普通键值行（key: value / key:）
+      [[ $line == *:* ]] || die "line $lineno: expected 'key: value', got: $line"
+      local key=${line%%:*}
+      local val=${line#*:}
+      val=${val#"${val%%[! ]*}"}            # 去全部前导空格
+
+      # 块标量 | > 不支持
+      case $val in
+        '|'|'>') die "line $lineno: block scalar not supported" ;;
+      esac
+
+      # 段键（level 1 无值）：webdav / watchexec / sync
+      case "$key:$val" in
+        webdav:|watchexec:|sync:)
+          if (( level != 1 )); then
+            die "line $lineno: section '$key' must be at level 1"
+          fi
+          [ "$idx" -ge 1 ] || die "line $lineno: section '$key' before any profile"
+          section=$key
+          last_key="" last_level=-1
+          continue
+          ;;
+      esac
+
+      # 空值：不输出行（空值=缺省，回落默认值）；记录为块状数组父键候选
+      if [ -z "$val" ]; then
+        case $level in
+          0) die "line $lineno: top-level bare key '$key' (top level must be array)" ;;
+          1|2) last_key="$key"; last_level=$level ;;
+          *) die "line $lineno: unexpected key '$key' at level $level (too deep)" ;;
+        esac
+        continue
+      fi
+
+      check_value "$val"
+
+      # 构造 KEY
+      local fullkey
+      case $level in
+        0) die "line $lineno: top-level bare key '$key' (top level must be array)" ;;
+        1)
+          # profile 直接字段：name（其余 WARN 容忍）
+          if [ "$key" = "name" ]; then
+            [ "$idx" -ge 1 ] || die "line $lineno: field 'name' before any profile"
+            fullkey="profile_${idx}.name"
+          else
+            printf 'parse_yaml: line %d: unknown profile field %s (WARN, ignored)\n' "$lineno" "$key" >&2
+            continue
+          fi
+          ;;
+        2)
+          # 段子键：须有当前段
+          if [ -z "$section" ]; then
+            die "line $lineno: key '$key' at level 2 but no section open"
+          fi
+          fullkey="profile_${idx}.${section}.${key}"
+          ;;
+        3)
+          # level 3 裸键（非 - item）→ 结构错误（嵌套过深）
+          die "line $lineno: unexpected key '$key' at level 3 (too deep)"
+          ;;
+        *) die "line $lineno: indentation too deep ($level levels)" ;;
+      esac
+
+      # 行内数组 or 标量
+      local uv
+      if ! try_inline_array "$fullkey" "$val"; then
+        uv=$(unquote "$val") || exit 1
+        printf '%s\t%s\n' "$fullkey" "$uv"
+      fi
+      last_key="$key"; last_level=$level
+    done < "$file"
+
+    [ "$idx" -ge 1 ] || die "no profile found (top level must be an array)"
+    exit 0
+  }
+
+  main "$@"
+)
+
+# ============ 全局 profile 数据 ============
+P_COUNT=0
+declare -a P_NAME P_PROFILE_NAME P_REMOTE_DIR P_LOCAL_DIR
+declare -a P_EXTS P_FILTER P_IGNORE P_FS_EVENTS
+declare -a P_DEBOUNCE P_POLL P_WNR P_DISCOVER P_DEFAULT_IGNORE P_POSTPONE
+declare -a P_INITIAL P_INTERVAL P_MAXFAIL P_KEEP P_PUSHDEL P_PULLDEL P_CONFLICT P_TOL
+declare -a S_URL S_USER S_PASS
+P=0                     # 当前操作 profile 索引
+
+# ============ 基础工具 ============
+log() { # log <LEVEL> <msg>（全局 PROFILE 名作前缀）
+  local ts
+  ts=$(date '+%Y-%m-%d %H:%M:%S')
+  mkdir -p "$(dirname "$LOG_FILE")"
+  printf '[%s] [%s] [%s] %s\n' "$ts" "${CUR_NAME:-}" "$1" "$2" >> "$LOG_FILE"
+}
+notify() { command -v notify-send >/dev/null 2>&1 && notify-send "webdav-sync" "$1" >/dev/null 2>&1 || true; }
+die() { # die <msg> [code]
+  echo "webdav-sync: $1" >&2
+  exit "${2:-1}"
+}
+die_usage() { echo "webdav-sync: $1" >&2; echo "用法: webdav-sync <run|push|pull|check-config|doctor|scaffold|status|help> [options]" >&2; exit 3; }
+
+# 时长 → 秒（支持 800ms / 10m / 3s / 1.5s / 1.5m / 数字秒）
+# 用 awk 做小数运算：bash 算术不支持小数，[ -le ] 也不接受
+parse_duration() {
+  local v=$1 u=""
+  case "$v" in
+    *ms) u=ms; v=${v%ms} ;;
+    *s)  u=s;  v=${v%s} ;;
+    *m)  u=m;  v=${v%m} ;;
+    *h)  u=h;  v=${v%h} ;;
+  esac
+  case "$u" in
+    ms) awk -v x="$v" 'BEGIN{printf "%.3f", x/1000}' ;;
+    s)  printf '%s' "$v" ;;
+    m)  awk -v x="$v" 'BEGIN{printf "%g", x*60}' ;;
+    h)  awk -v x="$v" 'BEGIN{printf "%g", x*3600}' ;;
+    *)  printf '%s' "$v" ;;
+  esac
+}
+check_duration() { # check_duration <值> <字段名>；合法返回 0
+  # 严格正则：数字(可选小数) + 可选单位，拒绝双单位(10m5s)/纯单位(ms)/负值/科学计数(1e3)
+  if [[ $1 =~ ^[0-9]+(\.[0-9]+)?(ms|s|m|h)?$ ]]; then
+    return 0
+  fi
+  echo "非法时长格式 [$1]（字段 $2，支持 800ms/10s/10m/1h/1.5s）" >&2
+  return 1
+}
+
+# URL 编码（UTF-8 安全，逐字符；od 输出小写 hex 统一转大写）
+url_encode() {
+  local s=$1 out="" c hex h
+  local -i i j
+  for ((i = 0; i < ${#s}; i++)); do
+    c=${s:i:1}
+    case "$c" in
+      [a-zA-Z0-9/._~-]) out+=$c ;;
+      *)
+        hex=$(printf '%s' "$c" | od -An -tx1 -v | tr -d ' \n' | tr 'a-f' 'A-F')
+        for ((j = 0; j < ${#hex}; j += 2)); do
+          h=${hex:j:2}
+          out+="%$h"
+        done
+        ;;
+    esac
+  done
+  printf '%s' "$out"
+}
+url_decode() { # 反解 %XX（%20 等）
+  printf '%b' "$(printf '%s' "$1" | sed 's/%\([0-9A-Fa-f][0-9A-Fa-f]\)/\\x\1/g')"
+}
+
+# 远程完整 URL（路径段自动编码；rd 与 p 间单斜杠规范化）
+remote_url() { # remote_url <相对远程路径>
+  local base="${S_URL[$P]:-}"; base=${base%/}
+  local rd="${P_REMOTE_DIR[$P]:-}"; rd=${rd%/}
+  local p=$1
+  local path="${rd:+$rd/}${p#/}"
+  printf '%s/%s' "$base" "$(url_encode "$path")"
+}
+
+# ============ WebDAV 请求 ============
+dav() { # dav <METHOD> <远程相对路径> [curl 附加参数...]；stdout=body，退出码=curl
+  local method=$1 path=$2
+  shift 2
+  curl -sS --max-time 60 --connect-timeout 10 -u "${S_USER[$P]}:${S_PASS[$P]}" \
+    -X "$method" "$@" "$(remote_url "$path")"
+}
+dav_code() { # dav_code <METHOD> <path> [...]; stdout=HTTP 码
+  local method=$1 path=$2
+  shift 2
+  curl -sS --max-time 60 --connect-timeout 10 -u "${S_USER[$P]}:${S_PASS[$P]}" \
+    -o /dev/null -w '%{http_code}' -X "$method" "$@" "$(remote_url "$path")"
+}
+# 目录存在探测：HEAD；405（不支持 HEAD collection）回退 PROPFIND depth=0
+dav_is_collection() {
+  local path=$1 code body
+  code=$(dav_code HEAD "$path")
+  case "$code" in
+    200|204|405) return 0 ;;
+    404|410) return 1 ;;
+    *)
+      body=$(dav PROPFIND "$path" -H 'Depth: 0' 2>/dev/null)
+      case "$body" in *collection*) return 0 ;; *) return 1 ;; esac
+      ;;
+  esac
+}
+# 确保 remote_dir 根存在（RFC 4918：MKCOL 不建中间集合，根缺失则 409）
+ensure_remote_root() {
+  [ -n "${P_REMOTE_DIR[$P]:-}" ] || return 0
+  if ! dav_is_collection ""; then
+    dav MKCOL "" >/dev/null 2>&1 && log INFO "MKCOL 远程根: ${P_REMOTE_DIR[$P]}"
+  fi
+}
+# 递归确保远程目录存在（参数 = 相对 remote_dir 的路径；RFC 4918：MKCOL 不自动创建中间集合）
+mkcol_recursive() {
+  local path=$1 cur="" seg
+  # 目录名可含 glob/花括号字符，无引号分词会展开 → 关掉；IFS=/ 只负责拆路径段
+  set -f; set +B
+  local IFS='/'
+  for seg in $path; do
+    [ -z "$seg" ] && continue
+    cur="$cur/$seg"
+    if ! dav_is_collection "$cur"; then
+      dav MKCOL "$cur" >/dev/null 2>&1 || { set +f; set -B; log WARN "MKCOL 失败: $cur"; return 1; }
+    fi
+  done
+  set +f; set -B
+  return 0
+}
+delete_remote() { # delete_remote <path>；404 视为成功
+  case "$(dav_code DELETE "$1")" in
+    200|204|404) return 0 ;;
+  esac
+  log WARN "DELETE 失败: $1"
+  return 1
+}
+
+# ============ PROPFIND 树列举 ============
+# 输出：<相对路径>\t<dir|file>\t<getlastmodified>\t<getetag>\t<getcontentlength>
+# 命名空间前缀容忍：D:/d:/无前缀
+parse_multistatus() {
+  local xml lines tag in_resp=0
+  local href="" type="file" glm="" etag="" glen=""
+  # dav 根 = URL 的路径部分（ownCloud 风格多段 /remote.php/dav/ 亦支持）：
+  # 取 scheme+host 之后的整段路径，再确保尾斜杠。无路径 URL（https://host）→ "/"。
+  local davprefix
+  davprefix=$(printf '%s' "${S_URL[$P]}" | sed -n 's#^[^/]*//[^/]*\(/.*\)$#\1#p')
+  [ -z "$davprefix" ] && davprefix="/"
+  davprefix="${davprefix%/}/"
+  lines=$(printf '%s' "$(cat)" | sed 's/></>\n</g')
+  while IFS= read -r tag; do
+    case "$tag" in
+      *'<response>'*|*'<D:response>'*|*'<d:response>'*)
+        in_resp=1; href=""; type="file"; glm=""; etag=""; glen=""
+        ;;
+      *'</response>'*|*'</D:response>'*|*'</d:response>'*)
+        if [ "$in_resp" = 1 ] && [ -n "$href" ]; then
+          # href 形如 /dav/Local/test/a.md → 相对 = 去掉 dav 根 + remote_dir 前缀
+          local rel=$href
+          rel=${rel#"$davprefix"}
+          local rdp="${P_REMOTE_DIR[$P]:-}"
+          if [ -n "$rdp" ]; then
+            # 前缀剥离须带目录边界，防止 rdp="a" 时把 "ab/f" 错剥成 "b/f"
+            if [ "${rel#"$rdp/"}" != "$rel" ]; then
+              rel=${rel#"$rdp/"}
+            elif [ "$rel" = "$rdp" ]; then
+              rel=""
+            else
+              continue   # 不在 remote_dir 子树内的条目 → 忽略
+            fi
+          fi
+          rel=${rel#/}
+          rel=$(url_decode "$rel")
+          rel=${rel%/}
+          [ -n "$rel" ] && printf '%s\x1f%s\x1f%s\x1f%s\x1f%s\n' "$rel" "$type" "$glm" "$etag" "$glen"
+        fi
+        in_resp=0
+        ;;
+      *)
+        [ "$in_resp" = 1 ] || continue
+        case "$tag" in
+          *'href>'*) href=$(printf '%s' "$tag" | sed -n 's#.*<[^>]*href>\([^<]*\)</.*#\1#p')
+            # XML 实体反转义：服务器 href 对 & 转义为 &amp;（OpenList 实测），
+            # 不还原会导致 rel 与本地文件名不匹配。&amp; 放最后，避免 &amp;lt; 双重解码。
+            # 注意 replacement 的 & 是"匹配内容"通配，字面 & 须写 \&
+            href=${href//&lt;/<}
+            href=${href//&gt;/>}
+            href=${href//&quot;/\"}
+            href=${href//&amp;/\&}
+            ;;
+          # collection 元素：前缀容忍（D:/d:/无）+ 属性容忍（OpenList 输出
+          # <D:collection xmlns:D="DAV:"/> 带属性，collection/ 匹配不到）；
+          # 仅匹配元素开标签或自闭合，etag 值含 "collection" 不会误判
+          *'<D:collection'*|*'<d:collection'*|*'<collection'*|*'collection/'*) type="dir" ;;
+          *'getlastmodified>'*) glm=$(printf '%s' "$tag" | sed -n 's#.*<[^>]*getlastmodified[^>]*>\([^<]*\)</.*#\1#p') ;;
+          *'getetag>'*) etag=$(printf '%s' "$tag" | sed -n 's#.*<[^>]*getetag[^>]*>\([^<]*\)</.*#\1#p'); etag=${etag#\"}; etag=${etag%\"} ;;
+          *'getcontentlength>'*) glen=$(printf '%s' "$tag" | sed -n 's#.*<[^>]*getcontentlength[^>]*>\([^<]*\)</.*#\1#p') ;;
+        esac
+        ;;
+    esac
+  done <<< "$lines"
+}
+propfind_depth1() { # propfind_depth1 <远程相对路径>
+  dav PROPFIND "$1" -H 'Depth: 1' \
+    --data-binary '<?xml version="1.0"?><D:propfind xmlns:D="DAV:"><D:prop><D:getlastmodified/><D:getetag/><D:getcontentlength/><D:resourcetype/></D:prop></D:propfind>'
+}
+# 递归列举整棵 remote_dir（逐层 depth=1）；输出 5 字段行；返回 1 = 远程目录不存在(404)或错误
+propfind_tree() {
+  local node="$1" resp
+  resp=$(propfind_depth1 "$node" 2>/dev/null) || return 1
+  local entries
+  entries=$(parse_multistatus <<< "$resp")
+  [ -n "$entries" ] || return 0
+  local rel type glm etag glen
+  while IFS=$'\x1f' read -r rel type glm etag glen; do
+    # depth=1 的 PROPFIND 总是返回被查目录自身条目 → 跳过，防递归死循环（比较前去尾斜杠）
+    [ "${rel%/}" = "${node%/}" ] && continue
+    # 路径穿越防御：拒绝绝对路径与 .. 路径段；但文件名含 ".."（如 v1..2.md）合法，
+    # 不能简单按 "含 .." 过滤——只拦真正构成路径段的 ..
+    case "$rel" in
+      ""|/*|".."|"../"*|*"/../"*|*"/..") continue ;;
+    esac
+    printf '%s\x1f%s\x1f%s\x1f%s\x1f%s\n' "$rel" "$type" "$glm" "$etag" "$glen"
+    # 目录递归带尾斜杠（无尾斜杠的目录 PROPFIND 部分服务器挂起）
+    [ "$type" = "dir" ] && propfind_tree "$rel/" || true
+  done <<< "$entries"
+  return 0
+}
+
+# ============ state.json（JSONL：每行一个对象） ============
+# meta: {"t":"meta","p":<profile>,"op":"idle|backup_pending|replace_pending","pf":<连续失败数>}
+# file: {"t":"file","p":<profile>,"f":<rel>,"lm":<本地mtime stat -c %y>,"re":<etag>,"rm":<远程mtime>,"sz":<size>,"le":<0|1>,"rle":<0|1>}
+# pending: {"t":"pending","p":<profile>,"f":<rel>}
+STATE_LINES=()
+state_load() { STATE_LINES=(); [ -f "$STATE_FILE" ] && mapfile -t STATE_LINES < "$STATE_FILE"; }
+state_save() {
+  mkdir -p "$(dirname "$STATE_FILE")"
+  printf '%s\n' "${STATE_LINES[@]}" > "$STATE_FILE.tmp" && mv "$STATE_FILE.tmp" "$STATE_FILE"
+}
+state_find_file() { # state_find_file <rel> → echo 行号；无匹配返回 1
+  local rel=$1 line
+  local -i i
+  for ((i = 0; i < ${#STATE_LINES[@]}; i++)); do
+    line=${STATE_LINES[$i]}
+    case "$line" in
+      "{\"t\":\"file\",\"p\":\"${CUR_NAME}\",\"f\":\"$rel\","*) echo "$i"; return 0 ;;
+    esac
+  done
+  return 1
+}
+state_field() { # state_field <行> <字段>
+  printf '%s' "$1" | sed -n "s#.*\"$2\":\"\\([^\"]*\\)\".*#\1#p"
+}
+state_file_set() { # state_file_set <rel> <lm> <re> <rm> <sz> <le> <rle>
+  local rel=$1 lm=$2 re=$3 rm=$4 sz=$5 le=$6 rle=$7
+  local idx
+  if idx=$(state_find_file "$rel"); then
+    STATE_LINES[$idx]="{\"t\":\"file\",\"p\":\"${CUR_NAME}\",\"f\":\"$rel\",\"lm\":\"$lm\",\"re\":\"$re\",\"rm\":\"$rm\",\"sz\":\"$sz\",\"le\":\"$le\",\"rle\":\"$rle\"}"
+  else
+    STATE_LINES+=("{\"t\":\"file\",\"p\":\"${CUR_NAME}\",\"f\":\"$rel\",\"lm\":\"$lm\",\"re\":\"$re\",\"rm\":\"$rm\",\"sz\":\"$sz\",\"le\":\"$le\",\"rle\":\"$rle\"}")
+  fi
+}
+state_file_del() {
+  local rel=$1 idx
+  if idx=$(state_find_file "$rel"); then
+    unset 'STATE_LINES[$idx]'
+    STATE_LINES=("${STATE_LINES[@]}")
+  fi
+}
+state_meta_set() { # state_meta_set <op|pf> <值>
+  local field=$1 val=$2 i line
+  local updated=0
+  for ((i = 0; i < ${#STATE_LINES[@]}; i++)); do
+    line=${STATE_LINES[$i]}
+    case "$line" in
+      "{\"t\":\"meta\",\"p\":\"${CUR_NAME}\","*)
+        local op pf
+        op=$(state_field "$line" op); pf=$(state_field "$line" pf)
+        [ "$field" = op ] && op=$val
+        [ "$field" = pf ] && pf=$val
+        STATE_LINES[$i]="{\"t\":\"meta\",\"p\":\"${CUR_NAME}\",\"op\":\"$op\",\"pf\":\"$pf\"}"
+        updated=1
+        ;;
+    esac
+  done
+  if [ "$updated" = 0 ]; then
+    STATE_LINES+=("{\"t\":\"meta\",\"p\":\"${CUR_NAME}\",\"op\":\"idle\",\"pf\":\"0\"}")
+    state_meta_set "$field" "$val"
+  fi
+}
+state_meta_get() { # state_meta_get <op|pf>
+  local field=$1 line
+  for line in "${STATE_LINES[@]}"; do
+    case "$line" in
+      "{\"t\":\"meta\",\"p\":\"${CUR_NAME}\","*) state_field "$line" "$field"; return 0 ;;
+    esac
+  done
+  case "$field" in op) echo idle ;; pf) echo 0 ;; esac
+}
+state_pending_list() { # 该 profile 的 pending_push 相对路径列表（换行分隔）
+  local line
+  for line in "${STATE_LINES[@]}"; do
+    # 引号 pattern 是整串匹配，须加尾部 * 才为前缀匹配（漏 * 会恒不命中，pending 永不补推）
+    case "$line" in
+      "{\"t\":\"pending\",\"p\":\"${CUR_NAME}\","*) state_field "$line" f; echo ;;
+    esac
+  done
+}
+state_pending_add() {
+  local rel=$1
+  # 去重：pending 已存在时不重复入列（防 push 失败反复 add 膨胀）
+  local line
+  for line in "${STATE_LINES[@]}"; do
+    case "$line" in
+      "{\"t\":\"pending\",\"p\":\"${CUR_NAME}\",\"f\":\"$rel\"}") return 0 ;;
+    esac
+  done
+  STATE_LINES+=("{\"t\":\"pending\",\"p\":\"${CUR_NAME}\",\"f\":\"$rel\"}")
+}
+state_pending_remove() {
+  local rel=$1 i line
+  local -a keep=()
+  for line in "${STATE_LINES[@]}"; do
+    case "$line" in
+      "{\"t\":\"pending\",\"p\":\"${CUR_NAME}\",\"f\":\"$rel\"}") continue ;;
+    esac
+    keep+=("$line")
+  done
+  STATE_LINES=("${keep[@]}")
+}
+state_has_files() { # 该 profile 是否有 file 基线条目
+  local line
+  for line in "${STATE_LINES[@]}"; do
+    case "$line" in
+      "{\"t\":\"file\",\"p\":\"${CUR_NAME}\","*) return 0 ;;
+    esac
+  done
+  return 1
+}
+
+# ============ 配置加载与校验 ============
+load_config() {
+  [ -f "$CONFIG_FILE" ] || die "config.yaml 不存在: $CONFIG_FILE（先用 webdav-sync scaffold 创建）" 2
+  local out
+  out=$(parse_yaml_file "$CONFIG_FILE" 2>/tmp/ws_cfg_err) || die "解析 config.yaml 失败: $(cat /tmp/ws_cfg_err)" 2
+  P_COUNT=0
+  local key val n rest
+  while IFS=$'\t' read -r key val; do   # parse_yaml 输出用 TAB（KEY\tVALUE）
+    [[ $key =~ ^profile_([0-9]+)\.(.*)$ ]] || continue
+    n=${BASH_REMATCH[1]}; rest=${BASH_REMATCH[2]}
+    [ "$n" -gt "$P_COUNT" ] && P_COUNT=$n
+    case "$rest" in
+      name) P_NAME[$n]=$val ;;
+      webdav.profile_name) P_PROFILE_NAME[$n]=$val ;;
+      webdav.remote_dir) P_REMOTE_DIR[$n]=$val ;;
+      webdav.local_dir) P_LOCAL_DIR[$n]=$val ;;
+      watchexec.exts) P_EXTS[$n]+="${P_EXTS[$n]:+ }$val" ;;
+      watchexec.filter) P_FILTER[$n]+="${P_FILTER[$n]:+ }$val" ;;
+      watchexec.ignore) P_IGNORE[$n]+="${P_IGNORE[$n]:+ }$val" ;;
+      watchexec.fs_events) P_FS_EVENTS[$n]+="${P_FS_EVENTS[$n]:+ }$val" ;;
+      watchexec.debounce) P_DEBOUNCE[$n]=$val ;;
+      watchexec.poll) P_POLL[$n]=$val ;;
+      watchexec.watch_non_recursive) P_WNR[$n]=$val ;;
+      watchexec.discover_ignore) P_DISCOVER[$n]=$val ;;
+      watchexec.default_ignore) P_DEFAULT_IGNORE[$n]=$val ;;
+      watchexec.postpone_initial_run) P_POSTPONE[$n]=$val ;;
+      sync.initial) P_INITIAL[$n]=$val ;;
+      sync.pull_interval) P_INTERVAL[$n]=$val ;;
+      sync.pull_max_failures) P_MAXFAIL[$n]=$val ;;
+      sync.keep_backups) P_KEEP[$n]=$val ;;
+      sync.push_on_delete) P_PUSHDEL[$n]=$val ;;
+      sync.pull_on_delete) P_PULLDEL[$n]=$val ;;
+      sync.conflict) P_CONFLICT[$n]=$val ;;
+      sync.conflict_tolerance) P_TOL[$n]=$val ;;
+    esac
+  done <<< "$out"
+
+  # 默认值填充
+  local i
+  for i in $(seq 1 "$P_COUNT"); do
+    [ -z "${P_EXTS[$i]:-}" ] && P_EXTS[$i]="md txt"
+    [ -z "${P_FILTER[$i]:-}" ] && P_FILTER[$i]=""
+    [ -z "${P_IGNORE[$i]:-}" ] && P_IGNORE[$i]=""
+    [ -z "${P_FS_EVENTS[$i]:-}" ] && P_FS_EVENTS[$i]="create modify remove rename"
+    [ -z "${P_DEBOUNCE[$i]:-}" ] && P_DEBOUNCE[$i]="800ms"
+    [ -z "${P_POLL[$i]:-}" ] && P_POLL[$i]="false"
+    [ -z "${P_WNR[$i]:-}" ] && P_WNR[$i]="false"
+    [ -z "${P_DISCOVER[$i]:-}" ] && P_DISCOVER[$i]="true"
+    [ -z "${P_DEFAULT_IGNORE[$i]:-}" ] && P_DEFAULT_IGNORE[$i]="true"
+    [ -z "${P_POSTPONE[$i]:-}" ] && P_POSTPONE[$i]="false"
+    [ -z "${P_INITIAL[$i]:-}" ] && P_INITIAL[$i]="pull"
+    [ -z "${P_INTERVAL[$i]:-}" ] && P_INTERVAL[$i]="10m"
+    [ -z "${P_MAXFAIL[$i]:-}" ] && P_MAXFAIL[$i]="6"
+    [ -z "${P_KEEP[$i]:-}" ] && P_KEEP[$i]="3"
+    [ -z "${P_PUSHDEL[$i]:-}" ] && P_PUSHDEL[$i]="true"
+    [ -z "${P_PULLDEL[$i]:-}" ] && P_PULLDEL[$i]="false"
+    [ -z "${P_CONFLICT[$i]:-}" ] && P_CONFLICT[$i]="newer_wins"
+    [ -z "${P_TOL[$i]:-}" ] && P_TOL[$i]="3s"
+  done
+}
+
+validate() { # 校验全部 profile；失败 exit 2。填充 secrets 与 ~ 展开
+  local i name
+  declare -A seen=()
+  for i in $(seq 1 "$P_COUNT"); do
+    name=${P_NAME[$i]:-}
+    [ -n "$name" ] || die "profile $i: name 缺失" 2
+    [[ $name =~ ^[a-z0-9_-]+$ ]] || die "profile $i [$name]: name 仅允许 [a-z0-9_-]" 2
+    [ -z "${seen[$name]:-}" ] || die "profile $i [$name]: name 重复" 2
+    seen[$name]=1
+
+    # profile_name：空 → fallback name；与 name 同字符集
+    [ -z "${P_PROFILE_NAME[$i]:-}" ] && P_PROFILE_NAME[$i]=$name
+    [[ ${P_PROFILE_NAME[$i]} =~ ^[a-z0-9_-]+$ ]] || die "profile $i [$name]: profile_name 仅允许 [a-z0-9_-]" 2
+
+    # local_dir：非空、存在、可读写；~/ 展开
+    local ld=${P_LOCAL_DIR[$i]:-}
+    [ -n "$ld" ] || die "profile $i [$name]: webdav.local_dir 缺失" 2
+    case "$ld" in "~/") ld=$HOME ;; "~/"*) ld="$HOME/${ld#\~/}" ;; esac
+    P_LOCAL_DIR[$i]=$ld
+    [ -d "$ld" ] || die "profile $i [$name]: local_dir 不存在: $ld" 2
+    [ -r "$ld" ] && [ -w "$ld" ] || die "profile $i [$name]: local_dir 不可读写: $ld" 2
+
+    # secrets
+    local sf="$SECRETS_DIR/${P_PROFILE_NAME[$i]}.env"
+    [ -f "$sf" ] || die "profile $i [$name]: secrets 文件不存在: $sf" 2
+    # source 前清残留：上一 profile 的 WEBDAV_URL/USER/PASS 会污染本 profile 缺失字段的校验
+    local _old
+    for _old in WEBDAV_URL WEBDAV_USER WEBDAV_PASS; do unset "$_old"; done
+    set -a; source "$sf"; set +a
+    [ -n "${WEBDAV_URL:-}" ] && [ -n "${WEBDAV_USER:-}" ] && [ -n "${WEBDAV_PASS:-}" ] || die "profile $i [$name]: secrets 缺 WEBDAV_URL/USER/PASS" 2
+    case "$WEBDAV_URL" in
+      http://*|https://*) ;;
+      *) die "profile $i [$name]: WEBDAV_URL 须 http(s):// 开头" 2 ;;
+    esac
+    [[ $WEBDAV_URL != http://* ]] || log WARN "WEBDAV_URL 非 HTTPS（明文传输）: ${WEBDAV_USER:-}"
+    S_URL[$i]=$WEBDAV_URL; S_USER[$i]=$WEBDAV_USER; S_PASS[$i]=$WEBDAV_PASS
+
+    # 时长与枚举
+    check_duration "${P_DEBOUNCE[$i]}" debounce || exit 2
+    check_duration "${P_INTERVAL[$i]}" pull_interval || exit 2
+    check_duration "${P_TOL[$i]}" conflict_tolerance || exit 2
+    # pull_max_failures 须正整数
+    case "${P_MAXFAIL[$i]}" in
+      ""|*[!0-9]*) die "profile $i [$name]: pull_max_failures 须正整数，实际 [${P_MAXFAIL[$i]}]" 2 ;;
+    esac
+    [ "${P_MAXFAIL[$i]}" -ge 1 ] || die "profile $i [$name]: pull_max_failures 须 ≥1" 2
+    case "${P_INITIAL[$i]}" in pull|push|skip) ;; *) die "profile $i [$name]: initial 非法 ${P_INITIAL[$i]}" 2 ;; esac
+    case "${P_CONFLICT[$i]}" in newer_wins|local_wins|remote_wins) ;; *) die "profile $i [$name]: conflict 非法" 2 ;; esac
+    local f v
+    for f in P_POLL P_WNR P_DISCOVER P_DEFAULT_IGNORE P_POSTPONE P_PUSHDEL P_PULLDEL; do
+      v=$(eval "echo \${$f[$i]:-}")
+      case "$v" in true|false) ;; *) die "profile $i [$name]: $f 须 true/false，实际 [$v]" 2 ;; esac
+    done
+  done
+}
+
+find_profile() { # find_profile <name> → P=索引；无则退出 3
+  local name=$1 i
+  for i in $(seq 1 "$P_COUNT"); do
+    [ "${P_NAME[$i]}" = "$name" ] && { P=$i; CUR_NAME=$name; return 0; }
+  done
+  die "profile 不存在: $name" 3
+}
+set_profile_env() { # set_profile_env <idx>：CUR_NAME / P 环境
+  P=$1
+  CUR_NAME=${P_NAME[$P]}
+}
+
+# ============ 本地 mtime / 变化判定 ============
+# rel 路径安全校验：拒绝绝对路径、路径段为 ..、以及会破坏 state.json/\x1f 分隔的字符
+# （state.json 直接拼接 JSON，无转义；文件名含 " \ 换行 \x1f 会损坏状态文件）
+rel_is_safe() { # rel_is_safe <rel>；安全返回 0
+  local rel=$1
+  case "$rel" in
+    ""|/*|*\\*|*\"*|*$'\n'*|*$'\x1f'*|*$'\r'*) return 1 ;;
+  esac
+  case "$rel" in
+    ".."|"../"*|*"/../"*|*"/.."|".."*) return 1 ;;
+  esac
+  return 0
+}
+# match_filter <rel>：P_FILTER 白名单判定（空 filter = 全部匹配）。
+# filter 语义 = 双向同步范围：除 watchexec -f 事件过滤外，full_align（push 侧）/pull 侧
+# 同样应用，避免全量对齐把范围外文件推/拉到本地。gitignore 简化语义：
+# 无斜杠模式匹配任意层级 basename（settings.json）；含斜杠模式按路径 glob（themes/** → themes/*）。
+match_filter() { # match_filter <rel>；在同步范围内返回 0
+  local rel=$1 fname=${1##*/} f
+  local -a flt=()
+  set -f  # 防 filter glob 值在展开时被目录内容展开
+  for f in ${P_FILTER[$P]:-}; do flt+=("$f"); done
+  set +f
+  [ ${#flt[@]} -eq 0 ] && return 0
+  for f in "${flt[@]}"; do
+    if [[ $f != */* ]]; then
+      case "$fname" in $f) return 0 ;; esac
+    else
+      case "$rel" in ${f//\*\*/*}) return 0 ;; esac
+    fi
+  done
+  return 1
+}
+local_mtime() { stat -c %y "$1" 2>/dev/null; }
+local_size() { stat -c %s "$1" 2>/dev/null; }
+# 基线差分：文件 mtime+size 与基线一致（用于 push 预检 / pull 判变）
+baseline_unchanged() { # baseline_unchanged <rel> <lm> <sz>；无基线条目 → 返回 1（视为变）
+  local rel=$1 lm=$2 sz=$3 idx
+  idx=$(state_find_file "$rel") || return 1
+  [ "$(state_field "${STATE_LINES[$idx]}" le)" = 1 ] || return 1
+  [ "$(state_field "${STATE_LINES[$idx]}" lm)" = "$lm" ] || return 1
+  [ "$(state_field "${STATE_LINES[$idx]}" sz)" = "$sz" ] || return 1
+  return 0
+}
+
+# ============ 推送 ============
+push_file() { # push_file <rel>；成功 0。调用方已持锁、已 state_load
+  local rel=$1
+  rel_is_safe "$rel" || { log WARN "push_file: 不安全路径跳过 $rel"; return 1; }
+  local lf="$LOCAL_DIR/$rel"
+  [ -f "$lf" ] || { log WARN "push_file: 本地文件不存在 $rel"; return 1; }
+
+  # 快照到缓存（cp -p 保留 mtime，防上传期间文件被续写）
+  local upl="$CACHE_DIR/$CUR_NAME/upload/$(dirname "$rel")"
+  mkdir -p "$upl" || return 1
+  cp -p "$lf" "$upl/$(basename "$rel")" || { log ERROR "快照失败 $rel"; return 1; }
+
+  # 递归 MKCOL 父目录（父链含 remote_dir 根）
+  ensure_remote_root
+  local parent; parent=$(dirname "$rel")
+  [ "$parent" = "." ] || mkcol_recursive "$parent" || { log ERROR "MKCOL 失败 $rel"; return 1; }
+
+  # PUT 上传（X-OC-Mtime 尽力保留）
+  local mtime_s hdr code etag
+  mtime_s=$(stat -c %Y "$lf")
+  hdr=$(mktemp)
+  code=$(curl -sS --max-time 300 --connect-timeout 10 -u "${S_USER[$P]}:${S_PASS[$P]}" \
+    -X PUT -T "$upl/$(basename "$rel")" -H "X-OC-Mtime: $mtime_s" \
+    -D "$hdr" -o /dev/null -w '%{http_code}' "$(remote_url "$rel")")
+  if [ "$code" = 200 ] || [ "$code" = 201 ] || [ "$code" = 204 ]; then
+    rm -f "$upl/$(basename "$rel")"
+    etag=$(grep -i '^Etag:' "$hdr" 2>/dev/null | head -1 | tr -d '\r' | cut -d' ' -f2-)
+    etag=${etag#\"}; etag=${etag%\"}
+    # 基线 rm 存 HTTP-date（与 PROPFIND getlastmodified 同格式，供无 etag 时的退化比较）；
+    # X-OC-Mtime 被服务器保留时二者相等；被改写时下次 pull 重拉一次后自愈
+    local rm_http
+    rm_http=$(LC_ALL=C date -u -d "@$mtime_s" +'%a, %d %b %Y %H:%M:%S GMT')
+    state_file_set "$rel" "$(local_mtime "$lf")" "$etag" "$rm_http" "$(local_size "$lf")" 1 1
+    state_pending_remove "$rel"
+    log INFO "push OK: $rel"
+    rm -f "$hdr"
+    return 0
+  fi
+  # 失败：保留快照 + 记 pending
+  state_pending_add "$rel"
+  log ERROR "push 失败 $rel → HTTP $code"
+  rm -f "$hdr"
+  return 1
+}
+
+# 本地删除 → 远程（push_on_delete 控制）
+handle_local_remove() { # handle_local_remove <rel>
+  local rel=$1 idx
+  rel_is_safe "$rel" || { log WARN "handle_local_remove: 不安全路径跳过 $rel"; return 1; }
+  if [ "${P_PUSHDEL[$P]}" = "true" ]; then
+    if ! delete_remote "$rel"; then
+      # 不记 pending：pending 补推走 push_file，对已删除文件只会 WARN 死循环；
+      # 删除重试交给下次全量对齐（启动/空输入 push 时 le=1 且本地不存在 → 再删）
+      log ERROR "DELETE 失败（留待下次全量对齐重试）: $rel"
+      return 1
+    fi
+    log INFO "DELETE OK: $rel"
+  else
+    log INFO "本地删除（push_on_delete=false 不删远程）: $rel"
+  fi
+  # 双侧状态：本地已删；远程若已删则整体清理条目
+  if idx=$(state_find_file "$rel"); then
+    local rle
+    rle=$(state_field "${STATE_LINES[$idx]}" rle)
+    if [ "$rle" = "1" ] && [ "${P_PUSHDEL[$P]}" = "true" ]; then
+      # 远程删除成功（上面 delete_remote 成功）→ 清理条目
+      state_file_del "$rel"
+    else
+      state_file_set "$rel" "" "$(state_field "${STATE_LINES[$idx]}" re)" "$(state_field "${STATE_LINES[$idx]}" rm)" "$(state_field "${STATE_LINES[$idx]}" sz)" 0 "$rle"
+    fi
+  fi
+  return 0
+}
+
+# 全量对齐：遍历本地目录与基线对比做增量推送 + 删除方向（空输入分支，docs/03 §1 注）
+full_align() {
+  log INFO "全量对齐开始"
+  local rel lm sz
+  # 推送方向：本地新/变 → push_file
+  local f
+  while IFS= read -r -d '' f; do
+    rel=${f#"$LOCAL_DIR"/}
+    case "$rel" in .webdav-staging*|.webdav-staging/*) continue ;; esac
+    match_filter "$rel" || continue   # filter 白名单：范围外不推
+    lm=$(local_mtime "$f"); sz=$(local_size "$f")
+    baseline_unchanged "$rel" "$lm" "$sz" || push_file "$rel"
+  done < <(find "$LOCAL_DIR" -mindepth 1 \
+    \( -name .webdav-staging -prune \) -o -type f -print0 2>/dev/null)
+
+  # 删除方向：基线条目（le=1）本地不存在 → 本地删除
+  local line
+  for line in "${STATE_LINES[@]}"; do
+    case "$line" in
+      "{\"t\":\"file\",\"p\":\"${CUR_NAME}\","*)
+        local rel2 le2
+        rel2=$(state_field "$line" f); le2=$(state_field "$line" le)
+        [ "$le2" = 1 ] || continue
+        rel_is_safe "$rel2" || { log WARN "full_align: 跳过不安全条目 $rel2"; continue; }
+        match_filter "$rel2" || continue   # 范围外条目不参与删除方向
+        [ -e "$LOCAL_DIR/$rel2" ] || handle_local_remove "$rel2"
+        ;;
+    esac
+  done
+  log INFO "全量对齐结束"
+}
+
+# 事件驱动 push（watchexec stdin JSON）
+parse_events() { # stdin: JSON 事件行 → 输出 rel\tfiletype\tsimple
+  local line abs ft simple rel
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    abs=$(printf '%s' "$line" | sed -n 's/.*"absolute":"\([^"]*\)".*/\1/p')
+    [ -z "$abs" ] && continue
+    ft=$(printf '%s' "$line" | sed -n 's/.*"filetype":"\([^"]*\)".*/\1/p')
+    simple=$(printf '%s' "$line" | sed -n 's/.*"simple":"\([^"]*\)".*/\1/p')
+    rel=${abs#"$LOCAL_DIR"/}
+    [ "$rel" = "$abs" ] && continue   # 事件路径不在监控根内
+    printf '%s\x1f%s\x1f%s\n' "$rel" "$ft" "$simple"
+  done
+}
+
+cmd_push() {
+  local profile=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --profile) profile=$2; shift 2 ;;
+      --profile=*) profile=${1#--profile=}; shift ;;
+      *) die_usage "未知参数: $1" ;;
+    esac
+  done
+  [ -n "$profile" ] || die_usage "push 需要 --profile NAME"
+  load_config; validate || exit 2
+  find_profile "$profile"
+  LOCAL_DIR=${P_LOCAL_DIR[$P]}
+  mkdir -p "$LOCK_DIR"
+  exec 9>"$LOCK_DIR/$CUR_NAME.lock"
+  flock 9
+  state_load
+  state_meta_set op idle
+
+  local evts
+  evts=$(cat)   # watchexec 事件 JSON；启动触发无事件 → 空
+  if [ -z "${evts//[[:space:]]/}" ]; then
+    full_align
+  else
+    local rel ft simple
+    while IFS=$'\x1f' read -r rel ft simple; do
+      # 路径归属过滤：staging 内一切事件不推送（双保险）
+      case "$rel" in .webdav-staging*|.webdav-staging/*) continue ;; esac
+      match_filter "$rel" || continue   # filter 白名单：范围外事件忽略（watchexec -f 双保险）
+      if [ "$simple" = "remove" ]; then
+        # 目录/文件删除
+        handle_local_remove "$rel"
+        continue
+      fi
+      # 基线差分预检：无变化事件跳过（防拉取替换 rename/touch 触发多余上传）
+      if [ -f "$LOCAL_DIR/$rel" ]; then
+        local lm sz
+        lm=$(local_mtime "$LOCAL_DIR/$rel"); sz=$(local_size "$LOCAL_DIR/$rel")
+        baseline_unchanged "$rel" "$lm" "$sz" && { log DEBUG "事件无变化跳过: $rel"; continue; }
+      fi
+      if [ "$ft" = "dir" ]; then
+        # 目录 create → 只 MKCOL
+        mkcol_recursive "$rel" && log INFO "MKCOL OK: $rel" || log ERROR "MKCOL 失败: $rel"
+      elif [ -f "$LOCAL_DIR/$rel" ]; then
+        push_file "$rel"
+      fi
+    done < <(parse_events <<< "$evts")
+  fi
+  state_save
+}
+
+# ============ 拉取 ============
+# 列出某文件全部 .bak（精确匹配 <basename>.<digits>.bak，新→旧）。
+# 用精确后缀过滤防前缀碰撞：文件 a 与 a.bak 的备份 glob 均为 a.*.bak，
+# 须拒绝 a.bak.456.bak 这类含额外点的名字（它不是文件 a 的备份）。
+list_backups() { # list_backups <bakdir> <basename>
+  local bakdir=$1 bn=$2 b s
+  local -a found=()
+  for b in "$bakdir"/"$bn".*.bak; do
+    [ -e "$b" ] || continue
+    s=${b#"$bakdir"/"$bn".}
+    # 只接受 <纯数字>.bak；拒绝 123.456.bak 这类含额外点的名字（文件 a 与 a.bak 的备份互相污染）。
+    # 注意不能按 "含点" 拒绝——正常后缀 123.bak 本身就含点
+    [[ $s =~ ^[0-9]+\.bak$ ]] || continue
+    found+=("$b")
+  done
+  # 时间戳为定长十进制数，字典序 = 数值序（新→旧）
+  printf '%s\n' "${found[@]}" | sort -r
+}
+
+pull_file() { # pull_file <rel> <远程glm> <远程etag> <远程size>；调用方已持锁
+  local rel=$1 rglm=$2 retag=$3 rsz=$4
+  rel_is_safe "$rel" || { log WARN "pull_file: 不安全路径跳过 $rel"; return 1; }
+  local lf="$LOCAL_DIR/$rel"
+  local stg="$LOCAL_DIR/.webdav-staging/$rel"
+  local stg_dir
+  stg_dir=$(dirname "$stg")
+  mkdir -p "$stg_dir" || { log ERROR "staging 目录创建失败 $rel"; return 1; }
+
+  # 1. GET 下载（-L 跟随 302；OpenList 跳真实下载）
+  local code
+  code=$(curl -sS -L --max-time 300 --connect-timeout 10 -u "${S_USER[$P]}:${S_PASS[$P]}" \
+    -o "$stg" -w '%{http_code}' "$(remote_url "$rel")")
+  if [ "$code" != 200 ]; then
+    rm -f "$stg"
+    log ERROR "GET 失败 $rel → HTTP $code"
+    return 1
+  fi
+  # 2. 校验大小
+  local sz
+  sz=$(stat -c %s "$stg" 2>/dev/null || echo 0)
+  if [ -n "$rsz" ] && [ "$sz" != "$rsz" ]; then
+    rm -f "$stg"
+    log ERROR "下载大小不符 $rel（$sz != $rsz），丢弃"
+    return 1
+  fi
+
+  # 3. 备份（目标存在时）——先备份成功才允许替换
+  local bakdir latest_bak
+  bakdir="$BACKUP_DIR/$CUR_NAME/$(dirname "$rel")"
+  if [ -e "$lf" ]; then
+    mkdir -p "$bakdir" || { rm -f "$stg"; return 1; }
+    cp -p "$lf" "$bakdir/$(basename "$rel").$(date +%s%N).bak" || {
+      rm -f "$stg"; log ERROR "备份失败，中止替换 $rel"; return 1; }
+  fi
+
+  # 3.5 备份成功 → 标记进行中并落盘（崩溃恢复依据，docs/03 §2.5）；
+  #     替换成功后再置回 idle。备份后/替换前崩溃 → recover 用 .bak 恢复
+  state_meta_set op backup_pending
+  state_save
+
+  # 4. 原子替换（staging 与目标同文件系统 → mv = rename(2)）
+  if ! mv "$stg" "$lf"; then
+    # rename 失败：用最新 .bak 回滚（保险）
+    latest_bak=$(ls -t "$bakdir"/"$(basename "$rel")".*.bak 2>/dev/null | head -1)
+    [ -n "$latest_bak" ] && cp -p "$latest_bak" "$lf"
+    state_meta_set op idle
+    state_save
+    log ERROR "rename 失败已回滚 $rel"
+    return 1
+  fi
+
+  # 5. touch 对齐远程 mtime + 更新基线 + 清理超额 .bak
+  [ -n "$rglm" ] && touch -d "$rglm" "$lf" 2>/dev/null
+  state_file_set "$rel" "$(local_mtime "$lf")" "$retag" "$rglm" "$(local_size "$lf")" 1 1
+  state_meta_set op idle
+  local -a baks
+  mapfile -t baks < <(list_backups "$bakdir" "$(basename "$rel")")
+  local keep=${P_KEEP[$P]}
+  local b
+  for b in "${baks[@]:$keep}"; do rm -f "$b"; done
+  log INFO "pull OK: $rel"
+  return 0
+}
+
+pull_once() { # pull_once <profile 索引>；返回 0 成功 / 1 失败（计入连续失败）
+  local i=$1
+  set_profile_env "$i"
+  LOCAL_DIR=${P_LOCAL_DIR[$i]}
+  mkdir -p "$LOCK_DIR"
+  exec 9>"$LOCK_DIR/$CUR_NAME.lock"
+  flock 9
+  state_load
+
+  # 0. 先补推 pending_push
+  local pf
+  while read -r pf; do
+    [ -n "$pf" ] && { match_filter "$pf" || continue; push_file "$pf" || true; }
+  done < <(state_pending_list)
+
+  # 1. PROPFIND 树
+  local tree ok=1 rel type glm etag glen
+  tree=$(propfind_tree "" 2>/dev/null) || ok=0
+  if [ "$ok" = 0 ]; then
+    # remote_dir 404 视为空远程目录（不算失败）；其他计入失败
+    local code
+    code=$(dav_code PROPFIND "" -H 'Depth: 0')
+    if [ "$code" = 404 ] || [ "$code" = 405 ]; then
+      log WARN "remote_dir 不存在（视为空）: ${P_REMOTE_DIR[$i]:-}"
+    else
+      state_meta_set pf "$(( $(state_meta_get pf) + 1 ))"
+      state_save
+      log ERROR "PROPFIND 失败 → HTTP $code"
+      return 1
+    fi
+  fi
+
+  # 2. 与基线对比 → 拉取队列
+  local -a queue=()
+  local rglm retag rsz
+  while IFS=$'\x1f' read -r rel type glm etag glen; do
+    [ "$type" = dir ] && continue
+    [ -n "$rel" ] || continue
+    match_filter "$rel" || continue   # filter 白名单：范围外不拉取
+    rglm=$glm; retag=$etag; rsz=$glen
+    local idx line le lm re
+    if idx=$(state_find_file "$rel"); then
+      line=${STATE_LINES[$idx]}
+      le=$(state_field "$line" le); lm=$(state_field "$line" lm)
+      re=$(state_field "$line" re)
+      # 远程无变化：etag 未变（无 etag 时退化用 mtime）
+      if [ -n "$re" ] && [ "$re" = "$retag" ]; then continue; fi
+      if [ -z "$re" ] && [ "$(state_field "$line" rm)" = "$rglm" ]; then continue; fi
+      # 远程变化 → 查本地侧状态（第四轮审查：不能直接拉）
+      if [ "$le" = 0 ]; then
+        log WARN "本地已删除，远程有变化，不恢复: $rel"
+        continue
+      fi
+      if [ -f "$LOCAL_DIR/$rel" ]; then
+        local clm csz
+        clm=$(local_mtime "$LOCAL_DIR/$rel"); csz=$(local_size "$LOCAL_DIR/$rel")
+        if [ "$clm" = "$lm" ] && [ "$csz" = "$(state_field "$line" sz)" ]; then
+          queue+=("$rel")   # 本地没变 → 拉取
+        else
+          # 真冲突 → conflict 分支
+          case "${P_CONFLICT[$i]}" in
+            remote_wins) queue+=("$rel") ;;
+            newer_wins)
+              local lsec rsec tol_ms diff_ms
+              lsec=$(date -d "$clm" +%s 2>/dev/null)
+              rsec=$(date -d "$rglm" +%s 2>/dev/null)
+              # 容忍窗口转毫秒整数比较（parse_duration 可能返回小数秒，[ -le ] 不接受小数）
+              tol_ms=$(awk -v t="$(parse_duration "${P_TOL[$i]}")" 'BEGIN{printf "%.0f", t*1000}')
+              diff_ms=$(( (rsec - lsec) * 1000 )); [ "$diff_ms" -lt 0 ] && diff_ms=$((-diff_ms))
+              if [ "$rsec" -ge "$lsec" ] || [ "$diff_ms" -le "$tol_ms" ]; then
+                queue+=("$rel")   # 远程新/平 → 拉取（窗口内 tie 保守远程）
+              else
+                log WARN "冲突: 本地更新，跳过拉取（交由 push 覆盖）: $rel"
+              fi
+              ;;
+            local_wins) log WARN "冲突 local_wins: 跳过拉取 $rel" ;;
+          esac
+        fi
+      else
+        queue+=("$rel")   # 本地文件不存在但 le=1（异常）→ 拉取重建
+      fi
+    else
+      # 基线无条目：首次碰撞 / 新文件
+      if [ -e "$LOCAL_DIR/$rel" ]; then
+        log WARN "首次碰撞（本地已有同名）: $rel"
+        case "${P_CONFLICT[$i]}" in
+          remote_wins|newer_wins) queue+=("$rel") ;;
+          local_wins) : ;;
+        esac
+      else
+        queue+=("$rel")
+      fi
+    fi
+  done <<< "$tree"
+
+  # 3. 拉取队列逐个执行 §2 流程
+  local q fail=0
+  for q in "${queue[@]}"; do
+    rel_is_safe "$q" || { log WARN "拉取队列跳过不安全路径: $q"; continue; }
+    # 从树数据取该文件指纹（重查一次简单方式：从 tree 行取）
+    local qline
+    qline=$(printf '%s\n' "$tree" | awk -F $'\x1f' -v r="$q" '$1==r && $2=="file"{print; exit}')
+    if [ -n "$qline" ]; then
+      rglm=$(printf '%s' "$qline" | cut -d $'\x1f' -f3)
+      retag=$(printf '%s' "$qline" | cut -d $'\x1f' -f4)
+      rsz=$(printf '%s' "$qline" | cut -d $'\x1f' -f5)
+    fi
+    pull_file "$q" "$rglm" "$retag" "$rsz" || fail=1
+  done
+
+  # 4. 远程不再存在（树里没有）→ 本地保留，清理远程指纹
+  local line rel2
+  local -a remote_set=()
+  while IFS=$'\x1f' read -r rel2 _t; do [ -n "$rel2" ] && remote_set+=("$rel2"); done <<< "$tree"
+  for line in "${STATE_LINES[@]}"; do
+    case "$line" in
+      "{\"t\":\"file\",\"p\":\"${CUR_NAME}\","*)
+        local fr rle2
+        fr=$(state_field "$line" f); rle2=$(state_field "$line" rle)
+        [ "$rle2" = 1 ] || continue
+        local found=0 j
+        for j in "${remote_set[@]}"; do [ "$j" = "$fr" ] && { found=1; break; }; done
+        if [ "$found" = 0 ]; then
+          if [ "${P_PULLDEL[$i]}" = "true" ]; then
+            # 防路径穿越/根删除：绝对路径或含 .. 的条目直接拒绝
+            case "$fr" in
+              ""|/*|*".."*)
+                log WARN "跳过不安全路径删除: $fr"
+                ;;
+              *)
+                rm -rf "$LOCAL_DIR/$fr" && log INFO "远程删除 → 本地删除: $fr"
+                state_file_del "$fr"
+                ;;
+            esac
+          else
+            local lrle
+            lrle=$(state_field "$line" le)
+            if [ "$lrle" = 0 ]; then
+              state_file_del "$fr"   # 双侧都删 → 清理条目
+            else
+              state_file_set "$fr" "$(state_field "$line" lm)" "" "" "$(state_field "$line" sz)" "$lrle" 0
+              log INFO "远程已删除，本地保留: $fr"
+            fi
+          fi
+        fi
+        ;;
+    esac
+  done
+
+  # 5. 连续失败计数（docs/03 §7）：任一步失败 pf+1，达 pull_max_failures 告警；
+  #    全成功清零。PROPFIND 失败分支（步骤 1）已提前 return 1 并计数。
+  local pf_new
+  if [ "$fail" = 1 ]; then
+    pf_new=$(( $(state_meta_get pf) + 1 ))
+    state_meta_set pf "$pf_new"
+    if [ "$pf_new" -ge "${P_MAXFAIL[$i]}" ]; then
+      log ERROR "连续拉取失败 $pf_new 次（≥ pull_max_failures=${P_MAXFAIL[$i]}）"
+      notify "${CUR_NAME}: 连续拉取失败 $pf_new 次"
+    fi
+    state_save
+    return 1
+  fi
+  state_meta_set pf 0
+  state_save
+  return 0
+}
+
+# ============ 崩溃恢复 ============
+recover() { # recover <profile 索引>（docs/03 §2.5）
+  local i=$1
+  set_profile_env "$i"
+  LOCAL_DIR=${P_LOCAL_DIR[$i]}
+  state_load
+  local op
+  op=$(state_meta_get op)
+  if [ "$op" != "idle" ]; then
+    # 非 idle：备份后/替换前崩溃 → 目标缺失或 size=0 → 用最新 .bak 恢复
+    log WARN "检测到未完成操作（operation_state=$op），执行恢复"
+    local line rel le
+    for line in "${STATE_LINES[@]}"; do
+      case "$line" in
+        "{\"t\":\"file\",\"p\":\"${CUR_NAME}\","*)
+          rel=$(state_field "$line" f)
+          le=$(state_field "$line" le)
+          rel_is_safe "$rel" || continue
+          if [ "$le" = 1 ] && { [ ! -s "$LOCAL_DIR/$rel" ] || [ ! -e "$LOCAL_DIR/$rel" ]; }; then
+            local latest
+            # 与 list_backups 同规则（精确后缀，拒绝 a.bak.456.bak 污染）
+            latest=$(list_backups "$BACKUP_DIR/$CUR_NAME/$(dirname "$rel")" "$(basename "$rel")" | head -1)
+            if [ -n "$latest" ]; then
+              mkdir -p "$(dirname "$LOCAL_DIR/$rel")"
+              cp -p "$latest" "$LOCAL_DIR/$rel" && log WARN "从 .bak 恢复: $rel"
+            fi
+          fi
+          ;;
+      esac
+    done
+    state_meta_set op idle
+    state_save
+  fi
+  # 清理残留 staging 与 upload
+  rm -rf "$LOCAL_DIR/.webdav-staging"
+  rm -rf "$CACHE_DIR/$CUR_NAME/upload"
+  log INFO "recover 完成"
+}
+
+# ============ 首次对齐 ============
+confirm_first_pull() { # 首次 pull 且本地非空：终端交互确认（--yes 跳过 / 无 TTY 回退 WARN+notify）
+  local answer
+  if [ "${FLAG_YES:-0}" = 1 ]; then return 0; fi
+  if [ -t 0 ]; then
+    printf '⚠️ 首次拉取将覆盖本地 %s（--yes 跳过确认），已手动备份？[y/N] ' "$LOCAL_DIR" >&2
+    read -r answer || die "输入中断（stdin 已关闭）" 1
+    case "${answer,,}" in y|yes) return 0 ;; *) die "已取消（首次 pull 未执行）" 1 ;; esac
+  else
+    log WARN "首次 pull 将覆盖本地（无 TTY，无法确认）：$LOCAL_DIR"
+    notify "首次拉取将覆盖本地 $LOCAL_DIR，建议先手动备份"
+    return 0
+  fi
+}
+
+initial_align() { # initial_align <profile 索引>：pull/push/skip 首次同步
+  local i=$1
+  set_profile_env "$i"
+  LOCAL_DIR=${P_LOCAL_DIR[$i]}
+  mkdir -p "$LOCK_DIR"
+  exec 9>"$LOCK_DIR/$CUR_NAME.lock"
+  flock 9
+  state_load
+  local initial=${P_INITIAL[$i]}
+  case "$initial" in
+    pull)
+      # 基线已存在 → 已完成首次初始化，跳过全量拉取（增量由轮询 pull_once 负责）；
+      # 否则每次 run 重启（systemd 重启/手动 run）都会重复下载+备份+替换（幂等但浪费流量/日志噪音）
+      if state_has_files; then
+        log INFO "initial=pull: 基线已存在，跳过首次拉取"
+      else
+        local nonempty=0
+        [ -n "$(find "$LOCAL_DIR" -mindepth 1 -not -path '*/.webdav-staging*' | head -1)" ] && nonempty=1
+        # 本地非空且无基线 → 终端交互确认（docs/05 §3）
+        if [ "$nonempty" = 1 ] && ! state_has_files; then
+          confirm_first_pull
+        fi
+        # 直接全量拉取：远程树 → 拉取每个文件
+        local tree rel type glm etag glen
+        if ! tree=$(propfind_tree "" 2>/dev/null); then
+          # remote_dir 404/405 视为空远程；其他错误 WARN（不中断后续，基线留空）
+          local pcode
+          pcode=$(dav_code PROPFIND "" -H 'Depth: 0')
+          [ "$pcode" = 404 ] || [ "$pcode" = 405 ] || log WARN "initial pull: PROPFIND 失败 HTTP $pcode"
+        fi
+        while IFS=$'\x1f' read -r rel type glm etag glen; do
+          [ "$type" = dir ] && continue
+          rel_is_safe "$rel" || { log WARN "initial pull: 跳过不安全路径 $rel"; continue; }
+          match_filter "$rel" || continue   # filter 白名单：只拉同步范围内的文件
+          pull_file "$rel" "$glm" "$etag" "$glen"
+        done <<< "$tree"
+      fi
+      ;;
+    push)
+      # 确保远程根存在，然后全量推本地文件
+      ensure_remote_root
+      full_align
+      ;;
+    skip)
+      # 只建基线：记录远程树 + 本地文件指纹，不传输
+      local tree2 rel2 type2
+      tree2=$(propfind_tree "" 2>/dev/null)
+      while IFS=$'\x1f' read -r rel2 type2 glm2 etag2 glen2; do
+        [ "$type2" = dir ] && continue
+        match_filter "$rel2" || continue   # 范围外文件不建基线
+        if [ -f "$LOCAL_DIR/$rel2" ]; then
+          state_file_set "$rel2" "$(local_mtime "$LOCAL_DIR/$rel2")" "$etag2" "$glm2" "$(local_size "$LOCAL_DIR/$rel2")" 1 1
+        else
+          state_file_set "$rel2" "" "$etag2" "$glm2" "$glen2" 0 1
+        fi
+      done <<< "$tree2"
+      # 本地有、远程无 → 建本地侧条目（rle=0），不推送
+      local f3 rel3
+      while IFS= read -r -d '' f3; do
+        rel3=${f3#"$LOCAL_DIR"/}
+        case "$rel3" in .webdav-staging*|.webdav-staging/*) continue ;; esac
+        match_filter "$rel3" || continue   # 范围外文件不建基线
+        state_find_file "$rel3" >/dev/null || state_file_set "$rel3" "$(local_mtime "$f3")" "" "" "$(local_size "$f3")" 1 0
+      done < <(find "$LOCAL_DIR" -mindepth 1 \( -name .webdav-staging -prune \) -o -type f -print0 2>/dev/null)
+      log INFO "initial=skip: 基线已建立（未传输）"
+      ;;
+  esac
+  state_save
+  # 释放 profile 锁（run 主进程内必须显式释放，否则 watchexec 触发的 push 永远阻塞在 flock）
+  exec 9>&-
+}
+
+# ============ watchexec 命令构造 ============
+build_watchexec_cmd() { # build_watchexec_cmd <profile 索引> → 数组 WX_CMD
+  local i=$1
+  local ld=${P_LOCAL_DIR[$i]}
+  WX_CMD=(watchexec -w "$ld" --project-origin "$ld")
+  [ -n "${P_EXTS[$i]:-}" ] && WX_CMD+=(-e "${P_EXTS[$i]// /,}")
+  # filter/ignore 值含 glob 字符（*.md、**/x/**），无引号 for 会展开 → 关 glob
+  set -f
+  local f
+  for f in ${P_FILTER[$i]:-}; do WX_CMD+=(-f "$f"); done
+  for f in ${P_IGNORE[$i]:-}; do WX_CMD+=(-i "$f"); done
+  set +f
+  WX_CMD+=(-i .webdav-staging -i ".webdav-staging/**")
+  WX_CMD+=(--fs-events "${P_FS_EVENTS[$i]// /,}" -d "${P_DEBOUNCE[$i]}")
+  [ "${P_POLL[$i]:-false}" = true ] && WX_CMD+=(--poll)
+  [ "${P_WNR[$i]:-false}" = true ] && WX_CMD+=(-W)
+  [ "${P_DISCOVER[$i]:-true}" != true ] && WX_CMD+=(--no-discover-ignore)
+  [ "${P_DEFAULT_IGNORE[$i]:-true}" != true ] && WX_CMD+=(--no-default-ignore)
+  [ "${P_POSTPONE[$i]:-false}" = true ] && WX_CMD+=(-p)
+  WX_CMD+=(--emit-events-to=json-stdio -- "$SELF" push --profile "${P_NAME[$i]}")
+}
+
+# ============ run ============
+cmd_run() {
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --yes) FLAG_YES=1; shift ;;
+      *) die_usage "未知参数: $1" ;;
+    esac
+  done
+  command -v watchexec >/dev/null || die "watchexec 未安装：sudo pacman -S watchexec" 1
+  load_config; validate || exit 2
+
+  # 单实例保护
+  mkdir -p "$LOCK_DIR"
+  exec 8>"$LOCK_DIR/run.lock"
+  flock -n 8 || die "run 已在运行（$LOCK_DIR/run.lock 被占用）" 1
+
+  # 崩溃恢复（全部 profile）
+  local i
+  for i in $(seq 1 "$P_COUNT"); do recover "$i"; done
+
+  # initial 对齐必须先于 spawn watchexec（docs/04 §2 启动顺序约束）
+  for i in $(seq 1 "$P_COUNT"); do initial_align "$i"; done
+
+  # 每 profile：watchexec 子进程 + 轮询后台
+  local -a child_pids=()
+  local -a poll_pids=()
+  for i in $(seq 1 "$P_COUNT"); do
+    set_profile_env "$i"
+    LOCAL_DIR=${P_LOCAL_DIR[$i]}
+    build_watchexec_cmd "$i"
+    "${WX_CMD[@]}" &
+    child_pids+=($!)
+    log INFO "watchexec 已启动（profile $CUR_NAME）"
+    (
+      local iv
+      iv=$(parse_duration "${P_INTERVAL[$i]}")
+      while true; do
+        sleep "$iv"
+        pull_once "$i" || true
+      done
+    ) &
+    poll_pids+=($!)
+  done
+
+  # 信号处理：优雅退出
+  trap 'log INFO "收到终止信号，退出中"; kill "${child_pids[@]}" "${poll_pids[@]}" 2>/dev/null; exit 0' TERM INT
+  wait
+}
+
+# ============ pull（手动） ============
+cmd_pull() {
+  local profile=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --profile) profile=$2; shift 2 ;;
+      --profile=*) profile=${1#--profile=}; shift ;;
+      *) die_usage "未知参数: $1" ;;
+    esac
+  done
+  [ -n "$profile" ] || die_usage "pull 需要 --profile NAME"
+  load_config; validate || exit 2
+  find_profile "$profile"
+  pull_once "$P" && exit 0 || exit 1
+}
+
+# ============ check-config / doctor / status ============
+cmd_check_config() {
+  load_config; validate || exit 2
+  echo "config.yaml 校验通过：$P_COUNT 个 profile"
+  local i
+  for i in $(seq 1 "$P_COUNT"); do
+    echo "  - $i: ${P_NAME[$i]}"
+    echo "      凭据: ${P_PROFILE_NAME[$i]}（${S_URL[$i]}）"
+    echo "      远程: ${P_REMOTE_DIR[$i]:-（根）} ↔ 本地: ${P_LOCAL_DIR[$i]}"
+    echo "      initial=${P_INITIAL[$i]} conflict=${P_CONFLICT[$i]} interval=${P_INTERVAL[$i]}"
+  done
+  exit 0
+}
+
+cmd_doctor() {
+  load_config; validate || exit 2
+  local i
+  for i in $(seq 1 "$P_COUNT"); do
+    set_profile_env "$i"
+    echo "== profile ${P_NAME[$i]} =="
+    local code
+    code=$(dav_code OPTIONS "" 2>/dev/null)
+    if [ "$code" = 200 ] || [ "$code" = 207 ]; then
+      echo "  OPTIONS: HTTP $code（可达性与认证 OK）"
+    else
+      echo "  OPTIONS: HTTP $code（可达性或认证异常）"
+    fi
+    local rd=${P_REMOTE_DIR[$i]:-}
+    code=$(dav_code PROPFIND "" -H 'Depth: 0' 2>/dev/null)
+    echo "  PROPFIND $rd: HTTP $code"
+    # 目录可写性：递归建临时目录再删（父链缺失时自动补齐）
+    local probe=".webdav-sync-doctor-$$"
+    if mkcol_recursive "$probe" 2>/dev/null; then
+      echo "  MKCOL 写测试 $rd/$probe: OK"
+      dav_code DELETE "$probe" >/dev/null 2>&1
+      echo "  （已清理测试目录）"
+    else
+      echo "  MKCOL 写测试 $rd/$probe: 失败（目录不可写或网络异常）"
+    fi
+  done
+  exit 0
+}
+
+cmd_status() {
+  load_config; validate || exit 2
+  echo "== webdav-sync 状态 =="
+  local i
+  for i in $(seq 1 "$P_COUNT"); do
+    set_profile_env "$i"
+    state_load
+    local running="未运行"
+    if pgrep -f "webdav-sync push --profile ${P_NAME[$i]}" >/dev/null 2>&1 || pgrep -f "watchexec.*--profile ${P_NAME[$i]}" >/dev/null 2>&1; then
+      running="运行中"
+    fi
+    echo "  ${P_NAME[$i]}: $running"
+    echo "    operation_state=$(state_meta_get op) 连续失败=$(state_meta_get pf)"
+  done
+  exit 0
+}
+
+# ============ scaffold（交互式添加 profile） ============
+normalize_exts() { # normalize_exts <raw>：逗号/空白分隔 → 逗号分隔小写无点扩展名；非法返回 1
+  local raw=$1 e out="" first=1
+  # 逗号→空格后按 IFS 空白切分；set -f 防 glob（输入 *.md 在含匹配文件目录被展开）
+  set -f
+  for e in ${raw//,/ }; do
+    e=${e#.}; e=${e,,}
+    [[ $e =~ ^[a-z0-9_-]+$ ]] || { echo "非法扩展名: [$e]（仅字母数字 _ -）" >&2; set +f; return 1; }
+    [ "$first" = 1 ] || out+=,
+    out+=$e; first=0
+  done
+  set +f
+  printf '%s' "$out"
+}
+
+valid_remote_dir() { # valid_remote_dir <dir>：空=根合法；拒绝 .. 段/空段/前导 /、空格、#（解析器值域不含 #）
+  [ -z "$1" ] && return 0
+  case "/$1/" in
+    *"/../"*|*"//"*) return 1 ;;
+  esac
+  case "$1" in
+    /*|*" "*|*"#"*) return 1 ;;
+  esac
+  return 0
+}
+
+safe_kv() { # safe_kv <KEY> <value>：单引号包裹 + 内部 ' 转义（'\''），防 source 时 $ 展开/空格分割/注释截断
+  local k=$1 v=$2
+  v=${v//\'/\'\\\'\'}
+  printf '%s=\x27%s\x27\n' "$k" "$v"
+}
+
+existing_credentials() { # existing_credentials：列出 secrets 目录 *.env 的去重排序文件名（凭据可选项）
+  local f
+  for f in "$SECRETS_DIR"/*.env; do
+    [ -f "$f" ] && printf '%s\n' "$(basename "$f" .env)"
+  done 2>/dev/null | sort -u
+}
+
+menu_select() { # menu_select <标题> <选项...>：↑↓ 选择回车确认；输出选中索引（1-based，0=取消）；非 TTY 直接返回 0
+  # 交互渲染全部走 stderr（调用方 $( ) 只捕获索引）；依赖 ANSI 光标控制
+  local title=$1; shift
+  local -a opts=("$@")
+  local n=${#opts[@]} cur=1 key k1 k2 i
+  [ "$n" = 0 ] && { printf '0'; return 0; }
+  [ -t 0 ] || { printf '0'; return 0; }   # 管道/脚本场景跳过菜单，调用方回落手动输入
+  printf '%s\n' "$title" >&2
+  for ((i = 0; i < n; i++)); do
+    [ $((i + 1)) -eq "$cur" ] && printf '  ▶ %s\n' "${opts[$i]}" >&2 || printf '    %s\n' "${opts[$i]}" >&2
+  done
+  printf '\e[?25l' >&2   # 隐藏光标，防选择过程中闪烁
+  while :; do
+    IFS= read -rsn1 key || { printf '\e[?25h' >&2; printf '0'; return 0; }
+    case "$key" in
+      $'\e')
+        # 方向键 = ESC [ A/B；-t 0.1 容忍单独按 ESC
+        if IFS= read -rsn2 -t 0.1 k1 k2; then
+          case "$k1$k2" in
+            '[A') cur=$((cur > 1 ? cur - 1 : n)) ;;
+            '[B') cur=$((cur < n ? cur + 1 : 1)) ;;
+          esac
+        fi
+        ;;
+      $'\n'|$'\r'|'') break ;;   # 回车确认：PTY 下 ICRNL 将 \r 转 \n，read 吞掉 \n 得空串
+    esac
+    # 重绘：光标上移 n 行回菜单区，逐行清除重写
+    printf '\e[%dA' "$n" >&2
+    for ((i = 0; i < n; i++)); do
+      printf '\r\e[K' >&2
+      [ $((i + 1)) -eq "$cur" ] && printf '  ▶ %s\n' "${opts[$i]}" >&2 || printf '    %s\n' "${opts[$i]}" >&2
+    done
+  done
+  # 退出前清掉菜单区（标题保留，菜单项清除，后续提示直接接在标题后）
+  printf '\e[%dA\e[J' "$n" >&2
+  printf '\e[?25h' >&2
+  printf '%d' "$cur"
+}
+
+ask_remote_dir() { # ask_remote_dir：读远程目录并校验；结果存 ASK_RDIR（主进程 read，防 $( ) 子 shell 吞输入）；read 失败返回 1
+  local rdir
+  while :; do
+    read -r rdir || return 1
+    if valid_remote_dir "$rdir"; then ASK_RDIR=$rdir; return 0; fi
+    echo "  非法：远程目录不允许 .. 段/空段/前导 /、空格、#" >&2
+  done
+}
+
+ask_local_dir() { # ask_local_dir：读本地目录（~/ 展开）；结果存 ASK_LDIR；read 失败返回 1
+  local ldir
+  while :; do
+    read -r ldir || return 1
+    case "$ldir" in
+      "~"|"~/") ldir=$HOME ;;
+      "~/"*) ldir="$HOME/${ldir#\~/}" ;;
+    esac
+    if [ -d "$ldir" ] && [ -w "$ldir" ]; then ASK_LDIR=$ldir; return 0; fi
+    echo "  目录不存在或不可写，重新输入" >&2
+  done
+}
+
+gen_yaml_block() { # gen_yaml_block <profile_name> <profile_name2> <remote_dir> <local_dir> <exts> <initial>
+  # 固定 2 空格缩进，输出全部默认值（docs/04 §3.4）；initial 缺省 pull
+  local name=$1 pname=$2 rdir=$3 ldir=$4 exts=$5 initial=${6:-pull}
+  printf -- '- name: %s\n' "$name"
+  printf '  webdav:\n'
+  [ -n "$pname" ] && [ "$pname" != "$name" ] && printf '    profile_name: %s\n' "$pname"
+  printf '    remote_dir: %s\n' "$rdir"
+  printf '    local_dir: %s\n' "$ldir"
+  printf '  watchexec:\n'
+  printf '    exts: [%s]\n' "$exts"
+  printf '    fs_events: [create, modify, remove, rename]\n'
+  printf '    debounce: 800ms\n'
+  printf '    poll: false\n'
+  printf '    watch_non_recursive: false\n'
+  printf '    discover_ignore: true\n'
+  printf '    default_ignore: true\n'
+  printf '    postpone_initial_run: false\n'
+  printf '  sync:\n'
+  printf '    initial: %s\n' "$initial"
+  printf '    pull_interval: 10m\n'
+  printf '    pull_max_failures: 6\n'
+  printf '    keep_backups: 3\n'
+  printf '    push_on_delete: true\n'
+  printf '    pull_on_delete: false\n'
+  printf '    conflict: newer_wins\n'
+  printf '    conflict_tolerance: 3s\n'
+}
+
+cmd_scaffold() {
+  local pname rdir ldir exts ini
+  local existing_names=""
+  # 读取现有 config（若存在）：解析失败立即中止——scaffold 只追加，不覆盖损坏配置
+  if [ -f "$CONFIG_FILE" ]; then
+    if parse_yaml_file "$CONFIG_FILE" >/dev/null 2>&1; then
+      existing_names=$(parse_yaml_file "$CONFIG_FILE" 2>/dev/null | sed -n 's/^profile_[0-9]*\.name\t//p')
+      if [ -n "$existing_names" ]; then
+        echo "现有条目:"
+        echo "$existing_names" | sed 's/^/- /'
+      else
+        echo "config.yaml 为空（尚无条目）"
+      fi
+      echo   # 信息区与输入区之间空行分隔
+    else
+      die "现有 config.yaml 无法解析，请先手动修复（scaffold 不会覆盖损坏配置）" 2
+    fi
+  fi
+
+  # a. 名称（[a-z0-9_-] 用于状态/日志/中转/锁目录名，必须文件名安全）
+  local name=""
+  while [ -z "$name" ]; do
+    printf '📌 名称 [a-z0-9_-]: '
+    read -r name || die "输入中断（stdin 已关闭）" 1
+    [[ $name =~ ^[a-z0-9_-]+$ ]] || { echo "  非法：仅 [a-z0-9_-]" >&2; name=""; continue; }
+    if [ -n "$existing_names" ] && echo "$existing_names" | grep -qx "$name"; then
+      echo "  已存在，换一个" >&2; name=""
+    fi
+  done
+
+  # b. 凭据（secrets 文件名）：已有凭据时菜单选择，否则手动输入；非法重问不降级
+  local cred="" sel
+  local -a cred_opts=()
+  while IFS= read -r pname; do cred_opts+=("$pname"); done < <(existing_credentials)
+  if [ "${#cred_opts[@]}" -gt 0 ]; then
+    cred_opts+=("手动输入")
+    sel=$(menu_select "🔑 凭据（↑↓ 选择，回车确认）" "${cred_opts[@]}") || die "输入中断（stdin 已关闭）" 1
+    [ "$sel" -gt 0 ] && cred=${cred_opts[$((sel - 1))]}
+    [ "$cred" = "手动输入" ] && cred=""
+  fi
+  if [ -z "$cred" ]; then
+    while :; do
+      printf '🔑 凭据（回车=%s）: ' "$name"
+      read -r pname || die "输入中断（stdin 已关闭）" 1
+      [ -z "$pname" ] && { cred=$name; break; }
+      [[ $pname =~ ^[a-z0-9_-]+$ ]] && { cred=$pname; break; }
+      echo "  非法：仅 [a-z0-9_-]" >&2
+    done
+  fi
+  local sf="$SECRETS_DIR/$cred.env"
+  local reuse=0
+  if [ -f "$sf" ]; then
+    echo "  将复用已有凭据：$sf"
+    reuse=1
+  fi
+
+  # c/d：URL（仅新 secrets）+ 远程/本地目录（profile 自身配置，复用凭据也要问）
+  local url user pass pass2
+  if [ "$reuse" = 0 ]; then
+    while :; do
+      printf '🌐 URL（http(s)://）: '
+      read -r url || die "输入中断（stdin 已关闭）" 1
+      case "$url" in http://*|https://*) break ;; *) echo "  非法：须 http(s):// 开头" >&2 ;; esac
+    done
+  fi
+  printf '📁 远程目录: '
+  ask_remote_dir || die "输入中断（stdin 已关闭）" 1
+  rdir=$ASK_RDIR
+  printf '📁 本地目录: '
+  ask_local_dir || die "输入中断（stdin 已关闭）" 1
+  ldir=$ASK_LDIR
+
+  # f/g：用户名/密码（仅新 secrets）
+  if [ "$reuse" = 0 ]; then
+    printf '👤 用户名: '
+    read -r user || die "输入中断（stdin 已关闭）" 1
+    while [ -z "$user" ]; do
+      printf '👤 用户名（必填）: '
+      read -r user || die "输入中断（stdin 已关闭）" 1
+    done
+    while :; do
+      printf '🔒 密码: '; read -rs pass || die "输入中断（stdin 已关闭）" 1; echo
+      [ -n "$pass" ] || { echo "  密码不能为空" >&2; continue; }
+      printf '🔒 再次输入: '; read -rs pass2 || die "输入中断（stdin 已关闭）" 1; echo
+      [ "$pass" = "$pass2" ] && break
+      echo "  两次输入不一致" >&2
+    done
+  fi
+
+  # h. 扩展名（逗号/空白分隔；剥点/小写；空=默认 md,txt）
+  exts=""
+  while :; do
+    printf '⚙️ 扩展名（默认 md,txt）: '
+    read -r exts || die "输入中断（stdin 已关闭）" 1
+    if [ -z "$exts" ]; then exts="md,txt"; break; fi
+    if exts=$(normalize_exts "$exts"); then break; fi
+  done
+
+  # i. 首次同步方向（其余 sync 参数保持默认，写入后可手动改）
+  ini=""
+  while :; do
+    printf '⚙️ 首次同步（默认 pull）: '
+    read -r ini || die "输入中断（stdin 已关闭）" 1
+    [ -z "$ini" ] && ini=pull
+    case "$ini" in pull|push|skip) break ;; *) echo "  非法：pull/push/skip" >&2; ini="" ;; esac
+  done
+
+  # 3. 汇总确认
+  echo
+  echo "────────── 汇总 ──────────"
+  echo "  名称    : $name"
+  echo "  凭据    : $cred$([ "$reuse" = 0 ] || echo '（复用）')"
+  [ "$reuse" = 0 ] && echo "  URL     : $url"
+  echo "  远程目录 : ${rdir:-（根）}"
+  echo "  本地目录 : $ldir"
+  echo "  扩展名  : $exts"
+  echo "  首次同步 : $ini"
+  echo "─────────────────────────"
+  printf '确认写入？[y/N] '
+  read -r ans || die "输入中断（stdin 已关闭）" 1
+  case "${ans,,}" in y|yes) ;; *) die "已取消" 1 ;; esac
+
+  # 4. 写入
+  mkdir -p "$CONFIG_DIR" "$SECRETS_DIR"
+  if [ "$reuse" = 0 ]; then
+    umask 077
+    cat > "$sf" << EOF
+$(safe_kv WEBDAV_URL "$url")
+$(safe_kv WEBDAV_USER "$user")
+$(safe_kv WEBDAV_PASS "$pass")
+EOF
+    chmod 600 "$sf"
+    # 写入后回读验证（source 必须成功且三字段齐）
+    set -a; source "$sf"; set +a
+    { [ -n "${WEBDAV_URL:-}" ] && [ -n "${WEBDAV_USER:-}" ] && [ -n "${WEBDAV_PASS:-}" ]; } || die "secrets 写入后回读失败: $sf" 2
+  fi
+  local block
+  block=$(gen_yaml_block "$name" "$cred" "$rdir" "$ldir" "$exts" "$ini")
+  if [ -f "$CONFIG_FILE" ] && [ -s "$CONFIG_FILE" ]; then
+    # 读回解析校验防破坏；临时文件 + mv 原子追加（旧内容在前，新 block 在后）
+    parse_yaml_file "$CONFIG_FILE" >/dev/null 2>&1 || die "现有 config.yaml 无法解析，中止写入" 2
+    cp "$CONFIG_FILE" "$CONFIG_FILE.tmp"
+    # 原文件末行无换行 → 补一个，防新 profile 块拼接到旧行
+    tail -c1 "$CONFIG_FILE" | grep -q . && printf '\n' >> "$CONFIG_FILE.tmp"
+    printf '%s\n' "$block" >> "$CONFIG_FILE.tmp"
+    mv "$CONFIG_FILE.tmp" "$CONFIG_FILE"
+  else
+    printf '%s\n' "$block" > "$CONFIG_FILE"
+  fi
+  # 写入后回读校验（防生成器/解析器不对称写坏配置）
+  parse_yaml_file "$CONFIG_FILE" >/dev/null 2>&1 || die "config 写入后无法解析，请检查 $CONFIG_FILE" 2
+
+  echo
+  echo "✅ 完成：profile '$name' 已添加"
+  echo "  config: $CONFIG_FILE"
+  echo "  secrets: $sf"
+  echo "下一步：webdav-sync check-config && webdav-sync run"
+  exit 0
+}
+
+
+# ============ 入口（仅直接执行时 dispatch） ============
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+case "${1:-help}" in
+  run) shift; cmd_run "$@" ;;
+  push) shift; cmd_push "$@" ;;
+  pull) shift; cmd_pull "$@" ;;
+  check-config) cmd_check_config ;;
+  doctor) cmd_doctor ;;
+  scaffold) cmd_scaffold ;;
+  status) cmd_status ;;
+  help|--help|-h)
+    cat << 'EOF'
+webdav-sync —— watchexec + WebDAV 双向同步（纯 bash）
+
+用法:
+  webdav-sync run [--yes]       常驻：watchexec 监控 + 轮询拉取
+  webdav-sync push --profile N  由 watchexec 调用：读 stdin 事件增量推送
+  webdav-sync pull --profile N  手动触发一次感知更新
+  webdav-sync check-config      校验配置与凭据（不联网）
+  webdav-sync doctor            联网诊断（OPTIONS/PROPFIND/写测试）
+  webdav-sync scaffold          交互式添加 profile
+  webdav-sync status            各 profile 运行状态
+
+退出码: 0 成功 / 1 运行时错误 / 2 配置错误 / 3 用法错误
+EOF
+    ;;
+  *) die_usage "未知命令: $1" ;;
+esac
+fi

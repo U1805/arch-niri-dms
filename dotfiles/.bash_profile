@@ -17,3 +17,10 @@ export no_proxy="localhost,127.0.0.1,::1,.local"
 export NO_PROXY="localhost,127.0.0.1,::1,.local"
 
 [[ -f ~/.bashrc ]] && . ~/.bashrc
+[[ -f "$HOME/.cargo/env" ]] && . "$HOME/.cargo/env"
+
+export PATH="$HOME/.local/bin:$PATH"
+
+# >>> ai-auth >>>
+[[ -f "$HOME/.local/share/ai-auth/env.sh" ]] && . "$HOME/.local/share/ai-auth/env.sh"
+# <<< ai-auth <<<

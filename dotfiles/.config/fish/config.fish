@@ -51,3 +51,7 @@ function lt
         command find "$target" -maxdepth 2 -print
     end
 end
+
+
+# Added by Antigravity CLI installer
+set -gx PATH "/home/dai0v0/.local/bin" $PATH

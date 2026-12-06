@@ -1,0 +1,408 @@
+#!/usr/bin/env python3
+"""
+Captive Portal detector and isolated Flatpak Chrome launcher.
+
+Usage:
+  portal                 Detect captive portal and open clean auth window
+  portal <url>           Open a specific URL in the clean auth window
+  portal --open <url>    Same as `portal <url>` (used by daemon notifications)
+  portal --gateway       Open current default gateway (http://<gw>/)
+  portal --check         Check portal status and print JSON result
+  portal --clean         Remove temporary Chrome portal profile directory
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+from urllib.parse import urljoin
+
+FLATPAK_APP_ID = "com.google.Chrome"
+PROFILE_ROOT = Path.home() / ".var" / "app" / FLATPAK_APP_ID / "cache" / "captive-portal"
+PROFILE_NAME = "CaptivePortal"
+
+PROXY_ENV_VARS = (
+    "http_proxy",
+    "https_proxy",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "all_proxy",
+    "ALL_PROXY",
+    "ftp_proxy",
+    "FTP_PROXY",
+    "no_proxy",
+    "NO_PROXY",
+)
+
+# (probe_url, expected_status, expected_body_substring_or_none)
+PROBES: list[tuple[str, int, str | None]] = [
+    ("http://connect.rom.miui.com/generate_204", 204, None),
+    ("http://nmcheck.gnome.org/check_network_status.txt", 200, "NetworkManager is online"),
+    ("http://captive.apple.com/hotspot-detect.html", 200, "Success"),
+]
+
+FALLBACK_HTTP_URL = "http://neverssl.com/"
+
+
+def clean_proxy_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
+    env = dict(os.environ if base_env is None else base_env)
+    for var in PROXY_ENV_VARS:
+        env.pop(var, None)
+    # Fill desktop session env vars only if missing (never modifies user/system config)
+    uid = os.getuid()
+    runtime_dir = env.setdefault("XDG_RUNTIME_DIR", f"/run/user/{uid}")
+    if "DBUS_SESSION_BUS_ADDRESS" not in env and Path(f"{runtime_dir}/bus").exists():
+        env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={runtime_dir}/bus"
+    if "WAYLAND_DISPLAY" not in env and Path(f"{runtime_dir}/wayland-1").exists():
+        env["WAYLAND_DISPLAY"] = "wayland-1"
+    return env
+
+
+def run_cmd(cmd: list[str], timeout: float = 5.0, strip_proxy: bool = False) -> subprocess.CompletedProcess[str] | None:
+    try:
+        return subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env=clean_proxy_env() if strip_proxy else None,
+        )
+    except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
+        return None
+
+
+def get_wifi_ssid() -> str:
+    res = run_cmd(["nmcli", "-t", "-f", "ACTIVE,SSID,DEVICE", "dev", "wifi"], timeout=3.0)
+    if not res or res.returncode != 0:
+        return ""
+    for line in res.stdout.splitlines():
+        parts = line.split(":")
+        if len(parts) >= 2 and parts[0] == "yes":
+            return parts[1]
+    return ""
+
+
+def get_default_gateway() -> tuple[str, str]:
+    """Return (gateway_ip, interface) for the main IPv4 default route."""
+    res = run_cmd(["ip", "-4", "route", "show", "default"], timeout=3.0)
+    if not res or res.returncode != 0:
+        return "", ""
+    for line in res.stdout.splitlines():
+        m_via = re.search(r"\bvia\s+(\S+)", line)
+        m_dev = re.search(r"\bdev\s+(\S+)", line)
+        if m_via and m_dev:
+            return m_via.group(1), m_dev.group(1)
+    return "", ""
+
+
+def detect_proxy_tun() -> bool:
+    """Detect if a proxy TUN (e.g. mihomo/Meta) is hijacking default routing.
+    Ignores overlay VPNs like easytier that only route a private subnet (e.g. 10.126.126.0/24).
+    """
+    tun_iface_re = re.compile(r"^(mihomo|meta|clash|sing|utun|tun\d*|wg\d*)", re.IGNORECASE)
+
+    # 1. Check main table for default or split-default (0.0.0.0/1) routes via a TUN device
+    res = run_cmd(["ip", "-4", "route", "show"], timeout=3.0)
+    if res and res.returncode == 0:
+        for line in res.stdout.splitlines():
+            if line.startswith(("default ", "0.0.0.0/1 ", "128.0.0.0/1 ")):
+                m_dev = re.search(r"\bdev\s+(\S+)", line)
+                if m_dev and tun_iface_re.match(m_dev.group(1)):
+                    return True
+
+    # 2. Check if mihomo/clash auto-route created a dedicated policy table pointing to a TUN device
+    res_all = run_cmd(["ip", "-4", "route", "show", "table", "all"], timeout=3.0)
+    if res_all and res_all.returncode == 0:
+        for line in res_all.stdout.splitlines():
+            if line.startswith("default "):
+                m_dev = re.search(r"\bdev\s+(\S+)", line)
+                if m_dev and re.match(r"^(mihomo|meta|clash|sing|utun)", m_dev.group(1), re.IGNORECASE):
+                    return True
+
+    return False
+
+
+def parse_http_response(raw: str) -> tuple[int | None, dict[str, str], str]:
+    """Parse HTTP status code, headers (lowercased keys), and body from `curl -i` output."""
+    if not raw:
+        return None, {}, ""
+    sep = "\r\n\r\n" if "\r\n\r\n" in raw else "\n\n"
+    head, _, body = raw.partition(sep)
+    lines = head.splitlines()
+    if not lines:
+        return None, {}, body
+
+    m = re.match(r"^HTTP/\S+\s+(\d{3})", lines[0].strip())
+    if not m:
+        return None, {}, body
+    status_code = int(m.group(1))
+
+    headers: dict[str, str] = {}
+    for line in lines[1:]:
+        if ":" in line:
+            k, v = line.split(":", 1)
+            headers[k.strip().lower()] = v.strip()
+    return status_code, headers, body
+
+
+def probe_once(url: str, expected_status: int, expected_substr: str | None) -> tuple[str, str]:
+    """Probe a single pure-HTTP endpoint bypassing all proxies.
+    Returns (state, target_url) where state in {'online', 'portal', 'error'}.
+    """
+    res = run_cmd(
+        [
+            "curl",
+            "-sS",
+            "-i",
+            "--noproxy",
+            "*",
+            "--connect-timeout",
+            "3",
+            "--max-time",
+            "4",
+            "-A",
+            "CaptiveNetworkSupport/1.0 wispr",
+            url,
+        ],
+        timeout=5.5,
+        strip_proxy=True,
+    )
+    if not res or res.returncode != 0:
+        return "error", ""
+
+    status_code, headers, body = parse_http_response(res.stdout)
+    if status_code is None:
+        return "error", ""
+
+    # 3xx redirect -> definitive captive portal
+    if status_code in (301, 302, 303, 307, 308):
+        loc = headers.get("location", "")
+        if loc:
+            return "portal", urljoin(url, loc)
+        return "portal", url
+
+    # Expected online response
+    if status_code == expected_status:
+        if expected_substr is None:
+            return "online", ""
+        if expected_substr in body:
+            return "online", ""
+        # 200 OK with unexpected content (HTML meta-refresh / JS redirect)
+        return "portal", url
+
+    # 200 returned on a 204 endpoint -> gateway intercepted with HTML login/redirect page
+    if expected_status == 204 and status_code == 200:
+        return "portal", url
+
+    # 5xx / 4xx from probe server -> inconclusive, try next probe
+    return "error", ""
+
+
+def check_portal() -> dict[str, object]:
+    ssid = get_wifi_ssid()
+    gateway, iface = get_default_gateway()
+    tun_active = detect_proxy_tun()
+
+    for probe_url, expected_status, expected_substr in PROBES:
+        state, target_url = probe_once(probe_url, expected_status, expected_substr)
+        if state == "portal":
+            return {
+                "status": "portal",
+                "url": target_url or probe_url,
+                "probe": probe_url,
+                "ssid": ssid,
+                "gateway": gateway,
+                "iface": iface,
+                "tun_active": tun_active,
+            }
+        if state == "online":
+            return {
+                "status": "online",
+                "url": "",
+                "probe": probe_url,
+                "ssid": ssid,
+                "gateway": gateway,
+                "iface": iface,
+                "tun_active": tun_active,
+            }
+
+    return {
+        "status": "offline",
+        "url": "",
+        "probe": "",
+        "ssid": ssid,
+        "gateway": gateway,
+        "iface": iface,
+        "tun_active": tun_active,
+    }
+
+
+def terminate_existing_portal_chrome() -> None:
+    """Gracefully stop any running Chrome instance using our dedicated portal profile."""
+    marker = f"--profile-directory={PROFILE_NAME}"
+    try:
+        res = subprocess.run(["pgrep", "-f", marker], capture_output=True, text=True, timeout=2.0)
+    except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
+        return
+    if res.returncode != 0:
+        return
+
+    my_pid = os.getpid()
+    pids = [int(p) for p in res.stdout.split() if p.isdigit() and int(p) != my_pid]
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+
+    if pids:
+        for _ in range(10):
+            alive = False
+            for pid in pids:
+                try:
+                    os.kill(pid, 0)
+                    alive = True
+                except OSError:
+                    pass
+            if not alive:
+                break
+            time.sleep(0.1)
+
+
+def prepare_clean_profile() -> Path:
+    """Wipe and recreate the isolated Chrome profile directory with HTTPS-First disabled."""
+    terminate_existing_portal_chrome()
+    shutil.rmtree(PROFILE_ROOT, ignore_errors=True)
+    profile_dir = PROFILE_ROOT / PROFILE_NAME
+    profile_dir.mkdir(parents=True, exist_ok=True)
+
+    # Pre-seed preferences so Chrome doesn't force-upgrade http:// portal URLs to https://
+    prefs = {
+        "https_only_mode_enabled": False,
+        "https_first_mode_enabled": False,
+        "browser": {
+            "has_seen_welcome_page": True,
+            "check_default_browser": False,
+        },
+        "dns_over_https": {
+            "mode": "off",
+        },
+    }
+    (profile_dir / "Preferences").write_text(json.dumps(prefs), encoding="utf-8")
+    (PROFILE_ROOT / "First Run").write_text("", encoding="utf-8")
+    return PROFILE_ROOT
+
+
+def launch_chrome_app(url: str) -> int:
+    user_data_dir = prepare_clean_profile()
+
+    cmd = [
+        "flatpak",
+        "run",
+        *(f"--unset-env={v}" for v in PROXY_ENV_VARS),
+        FLATPAK_APP_ID,
+        f"--user-data-dir={user_data_dir}",
+        f"--profile-directory={PROFILE_NAME}",
+        "--class=captive-portal",
+        f"--app={url}",
+        "--no-proxy-server",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-extensions",
+        "--disable-sync",
+        "--disable-background-networking",
+        "--disable-features=DnsOverHttps,HttpsUpgrades,HttpsFirstBalancedModeAutoEnable",
+        "--password-store=basic",
+        "--ozone-platform=wayland",
+        "--window-size=960,720",
+    ]
+
+    env = clean_proxy_env()
+    # Launch detached so CLI returns cleanly and notification callbacks don't block
+    subprocess.Popen(
+        cmd,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        prog="portal",
+        description="Detect captive portal and open an isolated Flatpak Chrome auth window.",
+    )
+    parser.add_argument("url", nargs="?", help="Optional explicit URL to open")
+    parser.add_argument("--open", dest="open_url", help="Open a specific URL directly without probing")
+    parser.add_argument("--check", action="store_true", help="Probe network and output JSON status")
+    parser.add_argument("--gateway", action="store_true", help="Open the current default gateway (http://<gw>/)")
+    parser.add_argument("--clean", action="store_true", help="Clean up the temporary portal profile directory")
+    args = parser.parse_args()
+
+    if args.clean:
+        terminate_existing_portal_chrome()
+        shutil.rmtree(PROFILE_ROOT, ignore_errors=True)
+        print(f"Cleaned: {PROFILE_ROOT}")
+        return 0
+
+    if args.check:
+        result = check_portal()
+        print(json.dumps(result, ensure_ascii=False))
+        return 0
+
+    if args.open_url:
+        return launch_chrome_app(args.open_url)
+
+    if args.url:
+        target = args.url if "://" in args.url else f"http://{args.url}"
+        return launch_chrome_app(target)
+
+    if args.gateway:
+        gw, _ = get_default_gateway()
+        if not gw:
+            print("未找到默认网关 IPv4 地址。", file=sys.stderr)
+            return 1
+        target = f"http://{gw}/"
+        print(f"正在打开网关地址: {target}")
+        return launch_chrome_app(target)
+
+    # Default interactive mode: probe first, then always open something useful
+    info = check_portal()
+    status = info["status"]
+    tun_active = bool(info["tun_active"])
+    ssid = str(info["ssid"] or "")
+    gw = str(info["gateway"] or "")
+
+    if tun_active:
+        print("提示：检测到当前存在接管默认路由的 TUN 网卡，如门户无法加载请先在 Sparkle 中临时关闭 TUN。")
+
+    if status == "portal":
+        target = str(info["url"])
+        label = f"「{ssid}」" if ssid else ""
+        print(f"检测到网络{label}需要门户认证，正在打开: {target}")
+        return launch_chrome_app(target)
+
+    if status == "online":
+        target = FALLBACK_HTTP_URL
+        print(f"当前探测显示网络已通畅；仍为你打开纯 HTTP 页面以手动触发/重登门户: {target}")
+        return launch_chrome_app(target)
+
+    # offline
+    target = f"http://{gw}/" if gw else FALLBACK_HTTP_URL
+    print(f"未能连接到探测服务器（可能卡在门户或断网），尝试打开: {target}")
+    return launch_chrome_app(target)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

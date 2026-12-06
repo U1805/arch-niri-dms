@@ -27,6 +27,8 @@ apply_user_desktop_settings() {
     flatpak override --user --filesystem=xdg-config/gtk-3.0
     flatpak override --user --env=GTK_THEME=adw-gtk3-dark
     flatpak override --user --filesystem=xdg-config/fontconfig
+    flatpak override --user --filesystem="$HOME/.bb-browser" com.google.Chrome
+    flatpak override --user --filesystem='~/Documents' com.wps.Office
   fi
 
   if [[ -L "$HOME/.local/share/themes" ]]; then
@@ -611,6 +613,37 @@ if pacman -Q keyd >/dev/null 2>&1; then
   fi
 else
   warn "keyd is not installed. Skip service configuration."
+fi
+
+# --- Docker service ---
+if pacman -Q docker >/dev/null 2>&1; then
+  section "Post-install" "Configure Docker service"
+  log "Add $TARGET_USER to the docker group."
+  usermod -aG docker "$TARGET_USER" || warn "Failed to add $TARGET_USER to the docker group."
+  systemctl daemon-reload || true
+  log "Enable and start the docker service."
+  if systemctl enable --now docker; then
+    success "The docker service is enabled and running."
+  else
+    error "docker.service could not be enabled or started."
+    FAILED_PACKAGES+=("config:docker-service")
+  fi
+else
+  warn "docker is not installed. Skip service configuration."
+fi
+
+# --- OpenSSH daemon ---
+if pacman -Q openssh >/dev/null 2>&1; then
+  section "Post-install" "Configure OpenSSH daemon"
+  log "Enable and start the sshd service."
+  if systemctl enable --now sshd; then
+    success "The sshd service is enabled and running."
+  else
+    error "sshd.service could not be enabled or started."
+    FAILED_PACKAGES+=("config:sshd-service")
+  fi
+else
+  warn "openssh is not installed. Skip service configuration."
 fi
 
 # ------------------------------------------------------------------------------

@@ -151,6 +151,15 @@ window-rule {
     match app-id=r#"org.quickshell$"#
     open-floating true
 }
+// Captive Portal 隔离认证窗口（居中浮动）
+window-rule {
+    match app-id=r#"^chrome-.*-CaptivePortal$"#
+    match app-id="captive-portal"
+    open-floating true
+    default-column-width { fixed 960; }
+    default-window-height { fixed 720; }
+    opacity 1.0
+}
 
 include "dms/binds.kdl"
 include "dms/alttab.kdl"

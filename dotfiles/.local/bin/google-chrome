@@ -1,0 +1,90 @@
+#!/bin/sh
+# google-chrome shim for bb-browser (2026-11-02)
+#
+# Why this exists:
+#   bb-browser's findBrowserExecutable() on Linux only runs `which` on exactly
+#   four names: google-chrome, google-chrome-stable, chromium-browser, chromium.
+#   This machine's Chrome is a flatpak (com.google.Chrome) -> not on PATH, so
+#   detection always fails with "Cannot find a Chromium-based browser".
+#   The flatpak build is also unusable for bb-browser's managed launch:
+#   its sandbox has no home filesystem permission, so the --user-data-dir
+#   (~/.bb-browser/browser/user-data) it passes would be unwritable.
+#   So this shim resolves a *sanitized* Chromium that can write that dir, and
+#   fills in a display (or falls back to headless) because bb-browser never
+#   passes --headless and the agent shell often has no DISPLAY/WAYLAND_DISPLAY.
+#
+# Overrides: BB_CHROME_MODE=headless|headed, BB_CHROME_BIN=/path/to/chrome
+
+set -eu
+
+# Binary resolution order (user's stated preference: flatpak build).
+# 1. explicit BB_CHROME_BIN
+# 2. flatpak com.google.Chrome  -- needs the user override granting write
+#    access to ~/.bb-browser, otherwise --user-data-dir is unwritable:
+#    flatpak override --user --filesystem=$HOME/.bb-browser com.google.Chrome
+# 3. distro-packaged chromium
+# 4. the copy under ~/.bb-browser/browser (dead weight: no code references it)
+resolve_cmd() {
+	if [ -n "${BB_CHROME_BIN:-}" ] && [ -x "${BB_CHROME_BIN}" ]; then
+		printf '%s' "$BB_CHROME_BIN"
+		return 0
+	fi
+	if command -v flatpak >/dev/null 2>&1 && flatpak info com.google.Chrome >/dev/null 2>&1; then
+		printf '%s' "flatpak"
+		return 0
+	fi
+	for c in /usr/bin/chromium /usr/bin/chromium-browser /usr/bin/google-chrome-stable \
+		/usr/bin/google-chrome /opt/google/chrome/chrome \
+		"$HOME/.bb-browser/browser/chrome-linux64/chrome"; do
+		if [ -x "$c" ]; then
+			printf '%s' "$c"
+			return 0
+		fi
+	done
+	echo "google-chrome shim: no usable Chromium found (install flatpak Chrome, chromium, or set BB_CHROME_BIN)" >&2
+	exit 127
+}
+
+# Cookie/keyring: without a D-Bus session (agent shells, tty), Chrome falls back to
+# the org.freedesktop.portal secret, gets a *different* key on each launch, and
+# every encrypted cookie (v11) becomes undecryptable -> logins silently vanish on
+# restart. --password-store=basic pins the legacy hardcoded-key store (v10) so a
+# profile keeps its session across restarts. Override with BB_CHROME_PASSSTORE.
+passstore=${BB_CHROME_PASSSTORE-basic}
+extra=""
+[ -n "$passstore" ] && extra="--password-store=$passstore"
+
+bin=$(resolve_cmd)
+launch() {
+	if [ "$bin" = "flatpak" ]; then
+		# shellcheck disable=SC2086
+		exec flatpak run com.google.Chrome $extra "$@"
+	fi
+	# shellcheck disable=SC2086
+	exec "$bin" $extra "$@"
+}
+
+# bb-browser launches the managed browser detached; it never adds --headless.
+# Supply a display when one exists, otherwise force the new headless mode.
+mode=${BB_CHROME_MODE:-auto}
+if [ "$mode" = "auto" ]; then
+	if [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; then
+		mode=headed
+	elif [ -S /tmp/.X11-unix/X0 ]; then
+		DISPLAY=:0
+		mode=headed
+	elif [ -f "/run/user/$(id -u)/wayland-1" ]; then
+		export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+		WAYLAND_DISPLAY=wayland-1
+		mode=headed
+	else
+		mode=headless
+	fi
+fi
+export DISPLAY="${DISPLAY:-}"
+[ -n "${WAYLAND_DISPLAY:-}" ] && export WAYLAND_DISPLAY
+
+if [ "$mode" = "headless" ]; then
+	launch --headless=new "$@"
+fi
+launch "$@"
